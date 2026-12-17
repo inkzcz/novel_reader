@@ -1,0 +1,777 @@
+"""Repository layer for multi-dimensional filtering, tag management, reading progress, and bookmarks."""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from app.converter import normalize_search_text, to_simplified
+from app.db import VALID_READING_STATUSES, Database, parse_tag_category, utc_now_iso
+
+
+class BookRepository:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    def count_books(self) -> int:
+        with self.db.session() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM books WHERE is_missing = 0").fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def get_library_stats(self) -> dict[str, Any]:
+        with self.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN is_missing = 0 THEN 1 ELSE 0 END) AS total,
+                    SUM(CASE WHEN is_missing = 0 AND organized = 1 THEN 1 ELSE 0 END) AS organized,
+                    SUM(CASE WHEN is_missing = 0 AND organized = 0 THEN 1 ELSE 0 END) AS unorganized,
+                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'unread' THEN 1 ELSE 0 END) AS unread,
+                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'reading' THEN 1 ELSE 0 END) AS reading,
+                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'finished' THEN 1 ELSE 0 END) AS finished,
+                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'dropped' THEN 1 ELSE 0 END) AS dropped,
+                    SUM(CASE WHEN is_missing = 0 AND is_favorite = 1 THEN 1 ELSE 0 END) AS favorites,
+                    SUM(CASE WHEN is_missing = 1 THEN 1 ELSE 0 END) AS missing
+                FROM books
+                """
+            ).fetchone()
+
+            untagged_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM books b
+                WHERE b.is_missing = 0
+                  AND NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)
+                """
+            ).fetchone()
+
+            tag_row = conn.execute("SELECT COUNT(*) AS cnt FROM tags").fetchone()
+
+        return {
+            "total": int(row["total"] or 0),
+            "organized": int(row["organized"] or 0),
+            "unorganized": int(row["unorganized"] or 0),
+            "unread": int(row["unread"] or 0),
+            "reading": int(row["reading"] or 0),
+            "finished": int(row["finished"] or 0),
+            "dropped": int(row["dropped"] or 0),
+            "favorites": int(row["favorites"] or 0),
+            "missing": int(row["missing"] or 0),
+            "untagged": int(untagged_row["cnt"] or 0),
+            "tag_count": int(tag_row["cnt"] or 0),
+        }
+
+    def purge_missing_books(self) -> int:
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM books WHERE is_missing = 1")
+            return cur.rowcount
+
+    def list_tags(self, q: str = "", simplified: bool = False, opencc_mode: str = "tw2sp") -> list[dict[str, Any]]:
+        q_norm = normalize_search_text(q)
+        params: list[Any] = []
+        where_sql = ""
+        if q_norm:
+            where_sql = "WHERE (t.name_norm LIKE ? OR t.name LIKE ?)"
+            params.extend([f"%{q_norm}%", f"%{q.strip()}%"])
+
+        with self.db.session() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    t.id,
+                    t.name,
+                    t.category,
+                    t.color,
+                    t.use_count,
+                    t.last_used_at,
+                    t.created_at,
+                    COUNT(CASE WHEN b.is_missing = 0 THEN bt.book_id END) AS book_count
+                FROM tags t
+                LEFT JOIN book_tags bt ON bt.tag_id = t.id
+                LEFT JOIN books b ON b.id = bt.book_id
+                {where_sql}
+                GROUP BY t.id
+                ORDER BY
+                    CASE WHEN t.category = '' THEN 1 ELSE 0 END,
+                    t.category ASC,
+                    book_count DESC,
+                    t.name ASC
+                """,
+                params,
+            ).fetchall()
+
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["display_name"] = to_simplified(item["name"], opencc_mode) if simplified else item["name"]
+            result.append(item)
+        return result
+
+    def create_or_get_tag(self, name: str, color: str = "") -> dict[str, Any]:
+        normalized_name, category = parse_tag_category(name)
+        if not normalized_name:
+            raise ValueError("Tag 名称不能为空。")
+        if len(normalized_name) > 48:
+            raise ValueError("Tag 名称长度不能超过 48 个字符。")
+
+        name_norm = normalize_search_text(normalized_name)
+        now = utc_now_iso()
+
+        with self.db.session() as conn:
+            existing = conn.execute(
+                "SELECT * FROM tags WHERE name = ? OR name_norm = ? LIMIT 1",
+                (normalized_name, name_norm),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+
+            cur = conn.execute(
+                """
+                INSERT INTO tags (name, name_norm, category, color, use_count, last_used_at, created_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?)
+                """,
+                (normalized_name, name_norm, category, color.strip(), now, now),
+            )
+            tag_id = cur.lastrowid
+            created = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
+            return dict(created)
+
+    def update_tag(self, tag_id: int, name: str | None = None, color: str | None = None) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            existing = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
+            if not existing:
+                return None
+
+            new_name = existing["name"]
+            new_category = existing["category"]
+            new_name_norm = existing["name_norm"]
+            if name is not None:
+                parsed_name, parsed_cat = parse_tag_category(name)
+                if not parsed_name:
+                    raise ValueError("Tag 名称不能为空。")
+                dup = conn.execute(
+                    "SELECT id FROM tags WHERE name = ? AND id != ?",
+                    (parsed_name, tag_id),
+                ).fetchone()
+                if dup:
+                    raise ValueError(f"已存在同名 Tag：{parsed_name}")
+                new_name = parsed_name
+                new_category = parsed_cat
+                new_name_norm = normalize_search_text(parsed_name)
+
+            new_color = color.strip() if color is not None else existing["color"]
+            conn.execute(
+                """
+                UPDATE tags
+                SET name = ?, name_norm = ?, category = ?, color = ?
+                WHERE id = ?
+                """,
+                (new_name, new_name_norm, new_category, new_color, tag_id),
+            )
+            updated = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
+            return dict(updated)
+
+    def delete_tag(self, tag_id: int) -> bool:
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+            return cur.rowcount > 0
+
+    def query_books(
+        self,
+        *,
+        q: str = "",
+        organized: str = "all",
+        reading_status: str = "all",
+        favorite: bool = False,
+        untagged: bool = False,
+        min_rating: int = 0,
+        include_tag_ids: list[int] | None = None,
+        exclude_tag_ids: list[int] | None = None,
+        include_missing: bool = False,
+        sort: str = "recent_read",
+        page: int = 1,
+        page_size: int = 48,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> dict[str, Any]:
+        conditions: list[str] = []
+        params: list[Any] = []
+
+        if not include_missing:
+            conditions.append("b.is_missing = 0")
+
+        if organized == "true":
+            conditions.append("b.organized = 1")
+        elif organized == "false":
+            conditions.append("b.organized = 0")
+
+        if reading_status in VALID_READING_STATUSES:
+            conditions.append("b.reading_status = ?")
+            params.append(reading_status)
+
+        if favorite:
+            conditions.append("b.is_favorite = 1")
+
+        if untagged:
+            conditions.append("NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)")
+
+        if min_rating > 0:
+            conditions.append("b.rating >= ?")
+            params.append(min_rating)
+
+        q_stripped = q.strip()
+        if q_stripped:
+            q_norm = normalize_search_text(q_stripped)
+            like_norm = f"%{q_norm}%"
+            like_raw = f"%{q_stripped}%"
+            conditions.append(
+                """
+                (
+                    b.title_norm LIKE ?
+                    OR b.author_norm LIKE ?
+                    OR b.filename_norm LIKE ?
+                    OR b.folder_norm LIKE ?
+                    OR b.title LIKE ?
+                    OR b.author LIKE ?
+                    OR EXISTS (
+                        SELECT 1
+                        FROM book_tags bt_q
+                        JOIN tags t_q ON t_q.id = bt_q.tag_id
+                        WHERE bt_q.book_id = b.id
+                          AND (t_q.name_norm LIKE ? OR t_q.name LIKE ?)
+                    )
+                )
+                """
+            )
+            params.extend([like_norm, like_norm, like_norm, like_norm, like_raw, like_raw, like_norm, like_raw])
+
+        # Multi-tag AND inclusion: book must contain EVERY tag in include_tag_ids
+        clean_inc = sorted({int(tid) for tid in (include_tag_ids or []) if int(tid) > 0})
+        if clean_inc:
+            placeholders = ",".join("?" for _ in clean_inc)
+            conditions.append(
+                f"""
+                (
+                    SELECT COUNT(DISTINCT bt_in.tag_id)
+                    FROM book_tags bt_in
+                    WHERE bt_in.book_id = b.id
+                      AND bt_in.tag_id IN ({placeholders})
+                ) = ?
+                """
+            )
+            params.extend(clean_inc)
+            params.append(len(clean_inc))
+
+        # Multi-tag NOT exclusion: book must NOT contain ANY tag in exclude_tag_ids
+        clean_exc = sorted({int(tid) for tid in (exclude_tag_ids or []) if int(tid) > 0})
+        if clean_exc:
+            placeholders = ",".join("?" for _ in clean_exc)
+            conditions.append(
+                f"""
+                NOT EXISTS (
+                    SELECT 1
+                    FROM book_tags bt_ex
+                    WHERE bt_ex.book_id = b.id
+                      AND bt_ex.tag_id IN ({placeholders})
+                )
+                """
+            )
+            params.extend(clean_exc)
+
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+        sort_map = {
+            "recent_read": "CASE WHEN b.last_read_at IS NULL THEN 1 ELSE 0 END ASC, b.last_read_at DESC, b.updated_at DESC, b.id DESC",
+            "updated_desc": "b.mtime_ns DESC, b.id DESC",
+            "created_desc": "b.created_at DESC, b.id DESC",
+            "title_asc": "b.title_norm ASC, b.id ASC",
+            "rating_desc": "b.rating DESC, b.is_favorite DESC, b.title_norm ASC",
+            "size_desc": "b.file_size DESC, b.id DESC",
+        }
+        order_sql = sort_map.get(sort, sort_map["recent_read"])
+
+        safe_page = max(1, page)
+        safe_size = max(1, min(200, page_size))
+        offset = (safe_page - 1) * safe_size
+
+        with self.db.session() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM books b {where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row["cnt"] or 0)
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    b.*,
+                    rp.chapter_index AS progress_chapter_index,
+                    rp.chapter_title AS progress_chapter_title,
+                    rp.position_ratio AS progress_position_ratio,
+                    rp.overall_percent AS progress_overall_percent,
+                    rp.updated_at AS progress_updated_at,
+                    (SELECT COUNT(*) FROM bookmarks bm WHERE bm.book_id = b.id) AS bookmark_count
+                FROM books b
+                LEFT JOIN reading_progress rp ON rp.book_id = b.id
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                [*params, safe_size, offset],
+            ).fetchall()
+
+            book_ids = [int(r["id"]) for r in rows]
+            tags_by_book = self._fetch_tags_for_books(conn, book_ids, simplified=simplified, opencc_mode=opencc_mode)
+
+        items = [
+            self._serialize_book_row(r, tags_by_book.get(int(r["id"]), []), simplified=simplified, opencc_mode=opencc_mode)
+            for r in rows
+        ]
+
+        return {
+            "total": total,
+            "page": safe_page,
+            "page_size": safe_size,
+            "items": items,
+        }
+
+    def get_book(self, book_id: int, simplified: bool = False, opencc_mode: str = "tw2sp") -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    b.*,
+                    rp.chapter_index AS progress_chapter_index,
+                    rp.chapter_title AS progress_chapter_title,
+                    rp.position_ratio AS progress_position_ratio,
+                    rp.paragraph_index AS progress_paragraph_index,
+                    rp.overall_percent AS progress_overall_percent,
+                    rp.updated_at AS progress_updated_at,
+                    (SELECT COUNT(*) FROM bookmarks bm WHERE bm.book_id = b.id) AS bookmark_count
+                FROM books b
+                LEFT JOIN reading_progress rp ON rp.book_id = b.id
+                WHERE b.id = ?
+                """,
+                (book_id,),
+            ).fetchone()
+            if not row:
+                return None
+            tags_map = self._fetch_tags_for_books(conn, [book_id], simplified=simplified, opencc_mode=opencc_mode)
+
+        return self._serialize_book_row(row, tags_map.get(book_id, []), simplified=simplified, opencc_mode=opencc_mode)
+
+    def _fetch_tags_for_books(
+        self,
+        conn: sqlite3.Connection,
+        book_ids: list[int],
+        *,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> dict[int, list[dict[str, Any]]]:
+        if not book_ids:
+            return {}
+        placeholders = ",".join("?" for _ in book_ids)
+        rows = conn.execute(
+            f"""
+            SELECT bt.book_id, t.id, t.name, t.category, t.color
+            FROM book_tags bt
+            JOIN tags t ON t.id = bt.tag_id
+            WHERE bt.book_id IN ({placeholders})
+            ORDER BY
+                CASE WHEN t.category = '' THEN 1 ELSE 0 END,
+                t.category ASC,
+                t.name ASC
+            """,
+            book_ids,
+        ).fetchall()
+
+        result: dict[int, list[dict[str, Any]]] = {}
+        for r in rows:
+            bid = int(r["book_id"])
+            name = r["name"]
+            result.setdefault(bid, []).append(
+                {
+                    "id": int(r["id"]),
+                    "name": name,
+                    "display_name": to_simplified(name, opencc_mode) if simplified else name,
+                    "category": r["category"],
+                    "color": r["color"],
+                }
+            )
+        return result
+
+    def _serialize_book_row(
+        self,
+        row: sqlite3.Row,
+        tags: list[dict[str, Any]],
+        *,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> dict[str, Any]:
+        d = dict(row)
+        title = d["title"]
+        author = d["author"]
+        prog_chapter_title = d.get("progress_chapter_title") or ""
+
+        progress = None
+        if d.get("progress_updated_at") is not None:
+            progress = {
+                "chapter_index": int(d.get("progress_chapter_index") or 0),
+                "chapter_title": to_simplified(prog_chapter_title, opencc_mode) if simplified else prog_chapter_title,
+                "position_ratio": float(d.get("progress_position_ratio") or 0.0),
+                "paragraph_index": int(d.get("progress_paragraph_index") or 0),
+                "overall_percent": round(float(d.get("progress_overall_percent") or 0.0), 1),
+                "updated_at": d["progress_updated_at"],
+            }
+
+        return {
+            "id": int(d["id"]),
+            "rel_path": d["rel_path"],
+            "filename": d["filename"],
+            "ext": d["ext"],
+            "title": title,
+            "display_title": to_simplified(title, opencc_mode) if simplified else title,
+            "author": author,
+            "display_author": to_simplified(author, opencc_mode) if simplified else author,
+            "file_size": int(d["file_size"]),
+            "chapter_count": int(d["chapter_count"]),
+            "organized": bool(d["organized"]),
+            "reading_status": d["reading_status"],
+            "rating": int(d["rating"]),
+            "is_favorite": bool(d["is_favorite"]),
+            "is_missing": bool(d["is_missing"]),
+            "bookmark_count": int(d.get("bookmark_count") or 0),
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+            "last_read_at": d["last_read_at"],
+            "tags": tags,
+            "progress": progress,
+        }
+
+    def update_book(self, book_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            existing = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not existing:
+                return None
+
+            fields: list[str] = []
+            params: list[Any] = []
+
+            if "title" in updates and updates["title"] is not None:
+                title = str(updates["title"]).strip()
+                if not title:
+                    raise ValueError("书名不能为空。")
+                fields.extend(["title = ?", "title_custom = 1", "title_norm = ?"])
+                params.extend([title, normalize_search_text(title)])
+
+            if "author" in updates and updates["author"] is not None:
+                author = str(updates["author"]).strip()
+                fields.extend(["author = ?", "author_custom = 1", "author_norm = ?"])
+                params.extend([author, normalize_search_text(author)])
+
+            if "organized" in updates and updates["organized"] is not None:
+                fields.append("organized = ?")
+                params.append(1 if bool(updates["organized"]) else 0)
+
+            if "reading_status" in updates and updates["reading_status"] is not None:
+                status = str(updates["reading_status"]).strip()
+                if status not in VALID_READING_STATUSES:
+                    raise ValueError(f"无效的阅读状态：{status}")
+                fields.append("reading_status = ?")
+                params.append(status)
+
+            if "rating" in updates and updates["rating"] is not None:
+                rating = max(0, min(5, int(updates["rating"])))
+                fields.append("rating = ?")
+                params.append(rating)
+
+            if "is_favorite" in updates and updates["is_favorite"] is not None:
+                fields.append("is_favorite = ?")
+                params.append(1 if bool(updates["is_favorite"]) else 0)
+
+            if fields:
+                fields.append("updated_at = ?")
+                params.append(now)
+                params.append(book_id)
+                conn.execute(f"UPDATE books SET {', '.join(fields)} WHERE id = ?", params)
+
+            if "tag_ids" in updates and updates["tag_ids"] is not None:
+                tag_ids = sorted({int(tid) for tid in updates["tag_ids"] if int(tid) > 0})
+                conn.execute("DELETE FROM book_tags WHERE book_id = ?", (book_id,))
+                for tid in tag_ids:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                        (book_id, tid, now),
+                    )
+                    conn.execute(
+                        "UPDATE tags SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
+                        (now, tid),
+                    )
+
+        return self.get_book(book_id)
+
+    def update_chapter_count(self, book_id: int, chapter_count: int) -> None:
+        with self.db.session() as conn:
+            conn.execute(
+                "UPDATE books SET chapter_count = ? WHERE id = ? AND chapter_count != ?",
+                (chapter_count, book_id, chapter_count),
+            )
+
+    def attach_tag_to_book(
+        self,
+        book_id: int,
+        *,
+        tag_id: int | None = None,
+        tag_name: str | None = None,
+        color: str = "",
+    ) -> dict[str, Any] | None:
+        if tag_id is None and not (tag_name and tag_name.strip()):
+            raise ValueError("必须提供 tag_id 或 tag_name。")
+
+        if tag_id is None:
+            tag = self.create_or_get_tag(tag_name or "", color=color)
+            resolved_tag_id = int(tag["id"])
+        else:
+            resolved_tag_id = int(tag_id)
+
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            book_exists = conn.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not book_exists:
+                return None
+            tag_exists = conn.execute("SELECT 1 FROM tags WHERE id = ?", (resolved_tag_id,)).fetchone()
+            if not tag_exists:
+                raise ValueError("指定的 Tag 不存在。")
+
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                (book_id, resolved_tag_id, now),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    "UPDATE tags SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
+                    (now, resolved_tag_id),
+                )
+            else:
+                conn.execute("UPDATE tags SET last_used_at = ? WHERE id = ?", (now, resolved_tag_id))
+            conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now, book_id))
+
+        return self.get_book(book_id)
+
+    def detach_tag_from_book(self, book_id: int, tag_id: int) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            book_exists = conn.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not book_exists:
+                return None
+            conn.execute("DELETE FROM book_tags WHERE book_id = ? AND tag_id = ?", (book_id, tag_id))
+            conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now, book_id))
+        return self.get_book(book_id)
+
+    def batch_update_books(self, book_ids: list[int], payload: dict[str, Any]) -> int:
+        clean_ids = sorted({int(bid) for bid in book_ids if int(bid) > 0})
+        if not clean_ids:
+            return 0
+
+        now = utc_now_iso()
+        placeholders = ",".join("?" for _ in clean_ids)
+
+        with self.db.session() as conn:
+            fields: list[str] = []
+            params: list[Any] = []
+
+            if payload.get("organized") is not None:
+                fields.append("organized = ?")
+                params.append(1 if bool(payload["organized"]) else 0)
+
+            if payload.get("reading_status") is not None:
+                status = str(payload["reading_status"]).strip()
+                if status not in VALID_READING_STATUSES:
+                    raise ValueError(f"无效的阅读状态：{status}")
+                fields.append("reading_status = ?")
+                params.append(status)
+
+            if payload.get("is_favorite") is not None:
+                fields.append("is_favorite = ?")
+                params.append(1 if bool(payload["is_favorite"]) else 0)
+
+            if payload.get("rating") is not None:
+                rating = max(0, min(5, int(payload["rating"])))
+                fields.append("rating = ?")
+                params.append(rating)
+
+            if fields:
+                fields.append("updated_at = ?")
+                params.append(now)
+                conn.execute(
+                    f"UPDATE books SET {', '.join(fields)} WHERE id IN ({placeholders})",
+                    [*params, *clean_ids],
+                )
+
+            add_tag_ids = sorted({int(tid) for tid in (payload.get("add_tag_ids") or []) if int(tid) > 0})
+            for tid in add_tag_ids:
+                for bid in clean_ids:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                        (bid, tid, now),
+                    )
+                conn.execute(
+                    "UPDATE tags SET use_count = use_count + ?, last_used_at = ? WHERE id = ?",
+                    (len(clean_ids), now, tid),
+                )
+
+            remove_tag_ids = sorted({int(tid) for tid in (payload.get("remove_tag_ids") or []) if int(tid) > 0})
+            if remove_tag_ids:
+                tag_ph = ",".join("?" for _ in remove_tag_ids)
+                conn.execute(
+                    f"DELETE FROM book_tags WHERE book_id IN ({placeholders}) AND tag_id IN ({tag_ph})",
+                    [*clean_ids, *remove_tag_ids],
+                )
+
+        return len(clean_ids)
+
+    def save_reading_progress(
+        self,
+        book_id: int,
+        *,
+        chapter_index: int,
+        chapter_title: str,
+        position_ratio: float,
+        paragraph_index: int,
+        overall_percent: float,
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        safe_ratio = max(0.0, min(1.0, float(position_ratio)))
+        safe_percent = max(0.0, min(100.0, float(overall_percent)))
+        safe_para = max(0, int(paragraph_index))
+        safe_chap = max(0, int(chapter_index))
+
+        with self.db.session() as conn:
+            book = conn.execute("SELECT id, reading_status FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not book:
+                return None
+
+            conn.execute(
+                """
+                INSERT INTO reading_progress (
+                    book_id, chapter_index, chapter_title, position_ratio,
+                    paragraph_index, overall_percent, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(book_id) DO UPDATE SET
+                    chapter_index = excluded.chapter_index,
+                    chapter_title = excluded.chapter_title,
+                    position_ratio = excluded.position_ratio,
+                    paragraph_index = excluded.paragraph_index,
+                    overall_percent = excluded.overall_percent,
+                    updated_at = excluded.updated_at
+                """,
+                (book_id, safe_chap, chapter_title.strip()[:120], safe_ratio, safe_para, safe_percent, now),
+            )
+
+            # Automatically transition 'unread' -> 'reading' when reading begins
+            if book["reading_status"] == "unread":
+                conn.execute(
+                    "UPDATE books SET reading_status = 'reading', last_read_at = ?, updated_at = ? WHERE id = ?",
+                    (now, now, book_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE books SET last_read_at = ? WHERE id = ?",
+                    (now, book_id),
+                )
+
+        return {
+            "book_id": book_id,
+            "chapter_index": safe_chap,
+            "chapter_title": chapter_title,
+            "position_ratio": safe_ratio,
+            "paragraph_index": safe_para,
+            "overall_percent": round(safe_percent, 1),
+            "updated_at": now,
+        }
+
+    def list_bookmarks(
+        self,
+        book_id: int,
+        *,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> list[dict[str, Any]]:
+        with self.db.session() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, book_id, chapter_index, chapter_title, paragraph_index,
+                       position_ratio, excerpt, note, created_at
+                FROM bookmarks
+                WHERE book_id = ?
+                ORDER BY chapter_index ASC, position_ratio ASC, id DESC
+                """,
+                (book_id,),
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            if simplified:
+                item["display_chapter_title"] = to_simplified(item["chapter_title"], opencc_mode)
+                item["display_excerpt"] = to_simplified(item["excerpt"], opencc_mode)
+            else:
+                item["display_chapter_title"] = item["chapter_title"]
+                item["display_excerpt"] = item["excerpt"]
+            items.append(item)
+        return items
+
+    def create_bookmark(
+        self,
+        book_id: int,
+        *,
+        chapter_index: int,
+        chapter_title: str,
+        paragraph_index: int = 0,
+        position_ratio: float = 0.0,
+        excerpt: str = "",
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            book_exists = conn.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not book_exists:
+                return None
+
+            cur = conn.execute(
+                """
+                INSERT INTO bookmarks (
+                    book_id, chapter_index, chapter_title, paragraph_index,
+                    position_ratio, excerpt, note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    book_id,
+                    max(0, int(chapter_index)),
+                    chapter_title.strip()[:120],
+                    max(0, int(paragraph_index)),
+                    max(0.0, min(1.0, float(position_ratio))),
+                    excerpt.strip()[:160],
+                    note.strip()[:200],
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return dict(row)
+
+    def update_bookmark_note(self, book_id: int, bookmark_id: int, note: str) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            cur = conn.execute(
+                "UPDATE bookmarks SET note = ? WHERE id = ? AND book_id = ?",
+                (note.strip()[:200], bookmark_id, book_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM bookmarks WHERE id = ?", (bookmark_id,)).fetchone()
+            return dict(row)
+
+    def delete_bookmark(self, book_id: int, bookmark_id: int) -> bool:
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM bookmarks WHERE id = ? AND book_id = ?", (bookmark_id, book_id))
+            return cur.rowcount > 0

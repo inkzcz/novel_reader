@@ -1,0 +1,42 @@
+# Docker exported images
+*.tar
+*.tar.gz
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & local configuration
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases (including WAL / SHM files)
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*-journal
+
+# Local runtime data, caches, and test libraries
+data/
+app_data/
+cache/
+novels/
+test_novels/
+sample_novels/
+tmp/
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

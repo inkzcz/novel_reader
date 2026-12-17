@@ -1,0 +1,20 @@
+services:
+  novel_reader:
+    image: novel_reader:0.1.0
+    container_name: novel_reader
+    ports:
+      - "8080:8080"
+    volumes:
+      # 建议以只读模式 (:ro) 挂载本地小说/文档目录，确保源文件绝不被修改
+      - ./novels:/data/novels:ro
+      # 挂载应用数据目录（存放 SQLite WAL 数据库与章节解析增量缓存）
+      - ./app_data:/data/app
+    environment:
+      - TZ=Asia/Shanghai
+      - NOVEL_READER_NOVELS_DIR=/data/novels
+      - NOVEL_READER_APP_DIR=/data/app
+      - NOVEL_READER_PORT=8080
+      - NOVEL_READER_SCAN_ON_STARTUP=auto
+      - NOVEL_READER_FILTER_FORUM_LINES=true
+      - NOVEL_READER_OPENCC_MODE=tw2sp
+    restart: unless-stopped

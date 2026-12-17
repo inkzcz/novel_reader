@@ -1,0 +1,2045 @@
+/* =========================================================
+   novel_reader Zero-CDN Mobile Eye-Care PWA Client
+   ========================================================= */
+
+(function () {
+  "use strict";
+
+  const STORAGE_KEY = "novel_reader_prefs_v1";
+
+  const THEME_META_COLORS = {
+    white: "#FFFFFF",
+    parchment: "#F5EEDB",
+    green: "#D7EAD5",
+    dark: "#1B1D21",
+    oled: "#000000",
+  };
+
+  const FONT_STACKS = {
+    sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif',
+    serif: '"Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", Georgia, serif',
+    kai: '"Kaiti SC", "STKaiti", "KaiTi", "DFKai-SB", serif',
+  };
+
+  const STATUS_LABELS = {
+    unread: "未读",
+    reading: "在读",
+    finished: "已读",
+    dropped: "弃读",
+  };
+
+  const DEFAULT_PREFS = {
+    theme: "parchment",
+    dimmer: 0,
+    pageMode: "scroll", // 'scroll' | 'paginated'
+    openccProfile: "raw", // 'raw' | 'tw2sp' | 't2s'
+    lastSimplifiedMode: "tw2sp",
+    fontFamily: "sans",
+    fontSize: 19,
+    lineHeight: 1.85,
+    paraGap: 14,
+    paddingX: 20,
+    firstLineIndent: true,
+    bookshelfView: "grid", // 'grid' | 'list'
+  };
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return { ...DEFAULT_PREFS };
+      return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
+    } catch (_err) {
+      return { ...DEFAULT_PREFS };
+    }
+  }
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.prefs));
+    } catch (_err) {
+      // Ignore storage quota errors in private mode
+    }
+  }
+
+  const state = {
+    prefs: loadPrefs(),
+    stats: null,
+    tags: [],
+    books: [],
+    totalBooks: 0,
+    page: 1,
+    pageSize: 36,
+    filters: {
+      q: "",
+      organized: "all",
+      readingStatus: "all",
+      favorite: false,
+      untagged: false,
+      minRating: 0,
+      includeTags: new Set(),
+      excludeTags: new Set(),
+      sort: "recent_read",
+    },
+    batchMode: false,
+    selectedBookIds: new Set(),
+    batchTagOps: new Map(), // tagId -> 'add' | 'remove'
+    editModalSelectedTags: new Set(),
+
+    // Reader state
+    reader: {
+      active: false,
+      book: null,
+      chapters: [],
+      tocReversed: false,
+      tocFilter: "",
+      chapterIndex: 0,
+      chapterData: null,
+      bookmarks: [],
+      menuOpen: false,
+      activePanel: null, // 'toc' | 'tags' | 'bookmarks' | 'settings' | null
+      pageIndex: 0,
+      totalPages: 1,
+      pageStepPx: 1,
+      progressTimer: null,
+    },
+  };
+
+  // --- Helpers ---
+  const $ = (id) => document.getElementById(id);
+
+  function isSimplifiedActive() {
+    return state.prefs.openccProfile !== "raw";
+  }
+
+  function activeOpenccMode() {
+    return state.prefs.openccProfile === "t2s" ? "t2s" : "tw2sp";
+  }
+
+  function formatBytes(bytes) {
+    if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function showToast(message, durationMs = 2400) {
+    const container = $("toast-container");
+    const el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = message;
+    container.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, durationMs);
+  }
+
+  async function apiRequest(path, options = {}) {
+    const headers = { ...(options.headers || {}) };
+    if (options.body && typeof options.body === "object" && !(options.body instanceof FormData)) {
+      headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(options.body);
+    }
+    const resp = await fetch(path, { ...options, headers });
+    if (!resp.ok) {
+      let detail = `请求失败 (${resp.status})`;
+      try {
+        const errJson = await resp.json();
+        if (errJson && errJson.detail) detail = errJson.detail;
+      } catch (_e) {
+        // Ignore JSON parse fallback
+      }
+      throw new Error(detail);
+    }
+    return resp.json();
+  }
+
+  // --- Apply Visual Preferences ---
+  function applyVisualPrefs() {
+    const p = state.prefs;
+    document.body.setAttribute("data-theme", p.theme);
+    const metaTheme = $("meta-theme-color");
+    if (metaTheme) {
+      metaTheme.setAttribute("content", THEME_META_COLORS[p.theme] || "#F5EEDB");
+    }
+
+    const mask = $("brightness-mask");
+    mask.style.opacity = String(Math.max(0, Math.min(0.75, p.dimmer / 100)));
+
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--reader-font-size", `${p.fontSize}px`);
+    rootStyle.setProperty("--reader-line-height", String(p.lineHeight));
+    rootStyle.setProperty("--reader-para-gap", `${p.paraGap}px`);
+    rootStyle.setProperty("--reader-padding-x", `${p.paddingX}px`);
+    rootStyle.setProperty("--reader-indent", p.firstLineIndent ? "2em" : "0");
+    rootStyle.setProperty("--reader-font-family", FONT_STACKS[p.fontFamily] || FONT_STACKS.sans);
+
+    // Sync controls in UI
+    $("label-global-simplified").textContent = isSimplifiedActive() ? "简体显示" : "原文显示";
+    $("btn-callout-simplified").textContent = isSimplifiedActive() ? "简体" : "原文";
+    $("btn-callout-simplified").classList.toggle("active", isSimplifiedActive());
+
+    $("label-view-mode").textContent = p.bookshelfView === "grid" ? "列表视图" : "卡片视图";
+    $("books-container").className = p.bookshelfView === "grid" ? "books-grid" : "books-list";
+
+    // Sync Reader Settings widgets
+    document.querySelectorAll("[data-set-theme]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.setTheme === p.theme);
+    });
+    $("slider-dimmer").value = String(p.dimmer);
+    $("val-dimmer").textContent = `${p.dimmer}%`;
+
+    document.querySelectorAll("[data-pagemode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.pagemode === p.pageMode);
+    });
+    $("select-opencc-profile").value = p.openccProfile;
+
+    document.querySelectorAll("[data-font]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.font === p.fontFamily);
+    });
+    $("slider-fontsize").value = String(p.fontSize);
+    $("val-fontsize").textContent = `${p.fontSize}px`;
+    $("slider-lineheight").value = String(p.lineHeight);
+    $("val-lineheight").textContent = Number(p.lineHeight).toFixed(2);
+    $("slider-paragap").value = String(p.paraGap);
+    $("val-paragap").textContent = `${p.paraGap}px`;
+    $("slider-paddingx").value = String(p.paddingX);
+    $("val-paddingx").textContent = `${p.paddingX}px`;
+    $("checkbox-indent").checked = Boolean(p.firstLineIndent);
+
+    if (state.reader.active) {
+      syncReaderModeContainers();
+    }
+  }
+
+  // =========================================================
+  // Bookshelf Data Loading & Rendering
+  // =========================================================
+  async function refreshAllBookshelfData() {
+    await Promise.all([loadStats(), loadTags(), loadBooks()]);
+  }
+
+  async function loadStats() {
+    try {
+      const stats = await apiRequest("/api/library/stats");
+      state.stats = stats;
+      $("library-summary-badge").textContent = `共 ${stats.total} 册 · 已整理 ${stats.organized} 册`;
+      $("stat-total").textContent = stats.total;
+      $("stat-organized").textContent = stats.organized;
+      $("stat-unorganized").textContent = stats.unorganized;
+      $("stat-unread").textContent = stats.unread;
+      $("stat-reading").textContent = stats.reading;
+      $("stat-finished").textContent = stats.finished;
+      $("stat-dropped").textContent = stats.dropped;
+      $("stat-favorites").textContent = stats.favorites;
+      $("stat-untagged").textContent = stats.untagged;
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function loadTags() {
+    try {
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const data = await apiRequest(`/api/tags?${params.toString()}`);
+      state.tags = data.items || [];
+      renderTagFilterBar();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function loadBooks() {
+    const f = state.filters;
+    const params = new URLSearchParams({
+      q: f.q,
+      organized: f.organized,
+      reading_status: f.readingStatus,
+      favorite: String(f.favorite),
+      untagged: String(f.untagged),
+      min_rating: String(f.minRating),
+      include_tags: Array.from(f.includeTags).join(","),
+      exclude_tags: Array.from(f.excludeTags).join(","),
+      sort: f.sort,
+      page: String(state.page),
+      page_size: String(state.pageSize),
+      simplified: String(isSimplifiedActive()),
+      mode: activeOpenccMode(),
+    });
+
+    try {
+      const data = await apiRequest(`/api/books?${params.toString()}`);
+      state.books = data.items || [];
+      state.totalBooks = data.total || 0;
+      renderBookshelf();
+      updateResetFiltersButton();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function hasActiveFilters() {
+    const f = state.filters;
+    return (
+      f.q.trim() !== "" ||
+      f.organized !== "all" ||
+      f.readingStatus !== "all" ||
+      f.favorite ||
+      f.untagged ||
+      f.minRating > 0 ||
+      f.includeTags.size > 0 ||
+      f.excludeTags.size > 0
+    );
+  }
+
+  function updateResetFiltersButton() {
+    $("btn-reset-filters").classList.toggle("hidden", !hasActiveFilters());
+  }
+
+  function formatTagChipHtml(tag, prefixSymbol = "") {
+    const label = tag.display_name || tag.name;
+    const idx = label.indexOf(":");
+    if (idx > 0) {
+      const cat = escapeHtml(label.slice(0, idx + 1));
+      const rest = escapeHtml(label.slice(idx + 1));
+      return `${prefixSymbol ? `<span>${prefixSymbol}</span>` : ""}<span class="tag-cat">${cat}</span><span>${rest}</span>`;
+    }
+    return `${prefixSymbol ? `<span>${prefixSymbol}</span>` : ""}<span>${escapeHtml(label)}</span>`;
+  }
+
+  function renderTagFilterBar() {
+    const wrap = $("tag-filter-list");
+    if (!state.tags.length) {
+      wrap.innerHTML = '<span class="muted-text">暂无标签，可在“标签管理”或阅读器呼出菜单中直接创建</span>';
+      return;
+    }
+
+    wrap.innerHTML = state.tags
+      .map((tag) => {
+        const isInc = state.filters.includeTags.has(tag.id);
+        const isExc = state.filters.excludeTags.has(tag.id);
+        const cls = isInc ? "tag-chip state-include" : isExc ? "tag-chip state-exclude" : "tag-chip";
+        const sym = isInc ? "+ " : isExc ? "− " : "";
+        return `<button type="button" class="${cls}" data-filter-tag-id="${tag.id}" title="单击包含(AND)，再点排除(NOT)">
+          ${formatTagChipHtml(tag, sym)}
+          <small>(${tag.book_count ?? 0})</small>
+        </button>`;
+      })
+      .join("");
+  }
+
+  function renderBookshelf() {
+    const container = $("books-container");
+    const emptyEl = $("empty-state");
+    const pageBar = $("pagination-bar");
+
+    if (!state.books.length) {
+      container.innerHTML = "";
+      emptyEl.classList.remove("hidden");
+      pageBar.classList.add("hidden");
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
+
+    container.innerHTML = state.books
+      .map((book) => {
+        const checked = state.selectedBookIds.has(book.id) ? "checked" : "";
+        const checkboxHtml = state.batchMode
+          ? `<input type="checkbox" class="batch-checkbox" data-select-book="${book.id}" ${checked} aria-label="选择书目" />`
+          : "";
+
+        const orgClass = book.organized ? "organized-switch-btn is-organized" : "organized-switch-btn";
+        const orgText = book.organized ? "✓ 已整理" : "待整理";
+
+        const authorPart = book.display_author ? `<span>${escapeHtml(book.display_author)}</span> · ` : "";
+        const chapPart = book.chapter_count > 0 ? ` · ${book.chapter_count} 章` : "";
+        const bmPart = book.bookmark_count > 0 ? ` · 书签 ${book.bookmark_count}` : "";
+        const ratingPart = book.rating > 0 ? ` · ${"★".repeat(book.rating)}` : "";
+
+        const pct = book.progress ? book.progress.overall_percent : 0;
+        const progressText = book.progress
+          ? `${escapeHtml(book.progress.chapter_title || `第 ${book.progress.chapter_index + 1} 章`)} · ${pct}%`
+          : "尚未开始阅读";
+
+        const tagsHtml = (book.tags || [])
+          .map(
+            (t) =>
+              `<button type="button" class="book-tag-pill" data-quick-filter-tag="${t.id}" title="点击按此标签筛选">${escapeHtml(
+                t.display_name || t.name
+              )}</button>`
+          )
+          .join("");
+
+        return `
+        <article class="book-card" data-book-card="${book.id}">
+          <div class="book-card-top">
+            <div class="book-title-group">
+              ${checkboxHtml}
+              <div>
+                <button type="button" class="book-title-link" data-open-book="${book.id}">
+                  ${escapeHtml(book.display_title || book.title)}
+                </button>
+                <div class="book-meta-line">
+                  <span class="ext-badge">${escapeHtml(book.ext.replace(".", ""))}</span>
+                  <span>${authorPart}${formatBytes(book.file_size)}${chapPart}${bmPart}${ratingPart}</span>
+                </div>
+              </div>
+            </div>
+            <button type="button" class="${orgClass}" data-toggle-organized="${book.id}" title="点击切换已整理状态">
+              ${orgText}
+            </button>
+          </div>
+
+          <div class="book-progress-row">
+            <span class="muted-text" style="max-width:72%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${progressText}</span>
+            <div class="mini-progress-track"><div class="mini-progress-fill" style="width:${pct}%"></div></div>
+          </div>
+
+          ${tagsHtml ? `<div class="book-tags-row">${tagsHtml}</div>` : ""}
+
+          <div class="book-status-bar">
+            <select class="status-badge-select" data-change-status="${book.id}" aria-label="阅读状态">
+              <option value="unread" ${book.reading_status === "unread" ? "selected" : ""}>未读</option>
+              <option value="reading" ${book.reading_status === "reading" ? "selected" : ""}>在读</option>
+              <option value="finished" ${book.reading_status === "finished" ? "selected" : ""}>已读</option>
+              <option value="dropped" ${book.reading_status === "dropped" ? "selected" : ""}>弃读</option>
+            </select>
+
+            <div class="book-quick-icons">
+              <button type="button" class="icon-btn ${book.is_favorite ? "fav-active" : ""}" data-toggle-fav="${book.id}" title="收藏">
+                ${book.is_favorite ? "★ 收藏" : "☆ 收藏"}
+              </button>
+              <button type="button" class="icon-btn" data-edit-book="${book.id}" title="编辑信息与打标签">
+                编辑/打标
+              </button>
+            </div>
+          </div>
+        </article>`;
+      })
+      .join("");
+
+    const totalPages = Math.max(1, Math.ceil(state.totalBooks / state.pageSize));
+    if (totalPages > 1) {
+      pageBar.classList.remove("hidden");
+      $("page-info-text").textContent = `第 ${state.page} / ${totalPages} 页（共 ${state.totalBooks} 册）`;
+      $("btn-page-prev").disabled = state.page <= 1;
+      $("btn-page-next").disabled = state.page >= totalPages;
+    } else {
+      pageBar.classList.add("hidden");
+    }
+
+    $("batch-selected-count").textContent = String(state.selectedBookIds.size);
+  }
+
+  // --- Quick Single-Book Mutations on Bookshelf ---
+  async function toggleBookOrganized(bookId) {
+    const book =
+      (state.reader.active && state.reader.book && state.reader.book.id === bookId
+        ? state.reader.book
+        : null) || state.books.find((b) => b.id === bookId);
+    if (!book) return;
+
+    const nextVal = !book.organized;
+    try {
+      const res = await apiRequest(`/api/books/${bookId}`, {
+        method: "PATCH",
+        body: { organized: nextVal },
+      });
+      syncUpdatedBookInState(res.book);
+      loadStats();
+      showToast(nextVal ? "已标记为「已整理」" : "已设为「待整理」");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function changeBookStatus(bookId, newStatus) {
+    try {
+      const res = await apiRequest(`/api/books/${bookId}`, {
+        method: "PATCH",
+        body: { reading_status: newStatus },
+      });
+      syncUpdatedBookInState(res.book);
+      loadStats();
+      showToast(`阅读状态已更新为「${STATUS_LABELS[newStatus] || newStatus}」`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function toggleBookFavorite(bookId) {
+    const book =
+      (state.reader.active && state.reader.book && state.reader.book.id === bookId
+        ? state.reader.book
+        : null) || state.books.find((b) => b.id === bookId);
+    if (!book) return;
+
+    const nextFav = !book.is_favorite;
+    try {
+      const res = await apiRequest(`/api/books/${bookId}`, {
+        method: "PATCH",
+        body: { is_favorite: nextFav },
+      });
+      syncUpdatedBookInState(res.book);
+      loadStats();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function syncUpdatedBookInState(updatedBook) {
+    if (!updatedBook) return;
+    // Re-fetch with current simplified mode display fields if needed
+    const idx = state.books.findIndex((b) => b.id === updatedBook.id);
+    if (idx >= 0) {
+      const oldProgress = state.books[idx].progress;
+      state.books[idx] = {
+        ...updatedBook,
+        progress: updatedBook.progress || oldProgress,
+      };
+      renderBookshelf();
+    }
+    if (state.reader.active && state.reader.book && state.reader.book.id === updatedBook.id) {
+      state.reader.book = {
+        ...updatedBook,
+        progress: updatedBook.progress || state.reader.book.progress,
+      };
+      renderReaderBookControls();
+    }
+  }
+
+  // =========================================================
+  // Modals: Tag Manager, Edit Book, Batch Tags
+  // =========================================================
+  function openModal(id) {
+    $(id).classList.remove("hidden");
+  }
+
+  function closeModal(id) {
+    $(id).classList.add("hidden");
+  }
+
+  function renderTagManagerModal() {
+    const listEl = $("tag-manager-list");
+    if (!state.tags.length) {
+      listEl.innerHTML = '<p class="muted-text">当前还没有任何标签，请在上方输入框新建。</p>';
+      return;
+    }
+
+    listEl.innerHTML = state.tags
+      .map(
+        (t) => `
+        <div class="tag-manager-item">
+          <div>
+            <strong>${escapeHtml(t.name)}</strong>
+            <span class="muted-text">（关联 ${t.book_count ?? 0} 册）</span>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-sm btn-outline" data-rename-tag="${t.id}" data-tag-name="${escapeHtml(t.name)}">改名</button>
+            <button type="button" class="btn btn-sm btn-outline" style="color:var(--danger)" data-delete-tag="${t.id}">删除</button>
+          </div>
+        </div>`
+      )
+      .join("");
+  }
+
+  function openEditBookModal(bookId) {
+    const book = state.books.find((b) => b.id === bookId);
+    if (!book) return;
+
+    $("edit-book-id").value = String(book.id);
+    $("edit-book-title").value = book.title;
+    $("edit-book-author").value = book.author || "";
+    $("edit-book-status").value = book.reading_status || "unread";
+    $("edit-book-rating").value = String(book.rating || 0);
+    $("edit-book-organized").checked = Boolean(book.organized);
+    $("edit-book-favorite").checked = Boolean(book.is_favorite);
+    $("edit-book-filepath").textContent = book.rel_path;
+    $("edit-book-quick-tag").value = "";
+
+    state.editModalSelectedTags = new Set((book.tags || []).map((t) => t.id));
+    renderEditBookTagsPicker();
+    openModal("modal-edit-book");
+  }
+
+  function renderEditBookTagsPicker() {
+    const wrap = $("edit-book-tags-picker");
+    if (!state.tags.length) {
+      wrap.innerHTML = '<span class="muted-text">暂无可选标签，可在上方快速新建</span>';
+      return;
+    }
+    wrap.innerHTML = state.tags
+      .map((t) => {
+        const active = state.editModalSelectedTags.has(t.id);
+        return `<button type="button" class="tag-chip ${active ? "state-include" : ""}" data-edit-pick-tag="${t.id}">
+          ${formatTagChipHtml(t, active ? "✓ " : "")}
+        </button>`;
+      })
+      .join("");
+  }
+
+  function openBatchTagsModal() {
+    if (state.selectedBookIds.size === 0) {
+      showToast("请先勾选需要操作的书目");
+      return;
+    }
+    state.batchTagOps.clear();
+    renderBatchTagsPicker();
+    openModal("modal-batch-tags");
+  }
+
+  function renderBatchTagsPicker() {
+    const wrap = $("batch-tags-picker");
+    if (!state.tags.length) {
+      wrap.innerHTML = '<span class="muted-text">暂无标签，请先在“标签管理”中新建标签</span>';
+      return;
+    }
+    wrap.innerHTML = state.tags
+      .map((t) => {
+        const op = state.batchTagOps.get(t.id);
+        const cls = op === "add" ? "tag-chip state-include" : op === "remove" ? "tag-chip state-exclude" : "tag-chip";
+        const sym = op === "add" ? "+ " : op === "remove" ? "− " : "";
+        return `<button type="button" class="${cls}" data-batch-op-tag="${t.id}">
+          ${formatTagChipHtml(t, sym)}
+        </button>`;
+      })
+      .join("");
+  }
+
+  // =========================================================
+  // Mobile Eye-Care Reader & Center-Tap Callout Menu
+  // =========================================================
+  async function openBookInReader(bookId) {
+    try {
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const tocData = await apiRequest(`/api/books/${bookId}/toc?${params.toString()}`);
+
+      state.reader.active = true;
+      state.reader.book = tocData.book;
+      state.reader.chapters = tocData.chapters || [];
+      state.reader.bookmarks = tocData.bookmarks || [];
+      state.reader.menuOpen = false;
+      state.reader.activePanel = null;
+
+      $("bookshelf-view").classList.add("hidden");
+      $("reader-view").classList.remove("hidden");
+      closeReaderCalloutMenu();
+      syncReaderModeContainers();
+
+      const prog = tocData.book.progress;
+      const startChapter = prog ? Math.min(prog.chapter_index, Math.max(0, state.reader.chapters.length - 1)) : 0;
+      const startRatio = prog ? prog.position_ratio : 0;
+
+      renderReaderBookControls();
+      renderTocList();
+      renderBookmarksList();
+
+      await loadReaderChapter(startChapter, { targetRatio: startRatio });
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function closeReaderToBookshelf() {
+    flushReadingProgressNow();
+    state.reader.active = false;
+    closeReaderCalloutMenu();
+    $("reader-view").classList.add("hidden");
+    $("bookshelf-view").classList.remove("hidden");
+    refreshAllBookshelfData();
+  }
+
+  function syncReaderModeContainers() {
+    const isPaged = state.prefs.pageMode === "paginated";
+    $("reader-scroll-container").classList.toggle("hidden", isPaged);
+    $("reader-paged-container").classList.toggle("hidden", !isPaged);
+
+    if (state.reader.active && state.reader.chapterData) {
+      if (isPaged) {
+        requestAnimationFrame(() => {
+          recalculatePagination(getCurrentPositionRatio());
+        });
+      } else {
+        updateReaderStatusStrip();
+      }
+    }
+  }
+
+  async function loadReaderChapter(chapterIndex, options = {}) {
+    if (!state.reader.book) return;
+    const totalCh = Math.max(1, state.reader.chapters.length);
+    const safeIdx = Math.max(0, Math.min(chapterIndex, totalCh - 1));
+
+    try {
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const chData = await apiRequest(
+        `/api/books/${state.reader.book.id}/chapters/${safeIdx}?${params.toString()}`
+      );
+
+      state.reader.chapterIndex = chData.index;
+      state.reader.chapterData = chData;
+
+      renderChapterContent(chData);
+      renderTocList();
+      updateCalloutProgressDock();
+
+      // Position restoration (ratio, paragraphIndex, or end-of-chapter when stepping backward)
+      if (state.prefs.pageMode === "paginated") {
+        requestAnimationFrame(() => {
+          if (options.goLastPage) {
+            recalculatePagination(1.0, true);
+          } else if (typeof options.paragraphIndex === "number" && options.paragraphIndex > 0) {
+            const ratioEstimate =
+              chData.paragraphs.length > 0 ? options.paragraphIndex / chData.paragraphs.length : 0;
+            recalculatePagination(options.targetRatio || ratioEstimate);
+          } else {
+            recalculatePagination(options.targetRatio || 0);
+          }
+          scheduleReadingProgressSave();
+        });
+      } else {
+        const scroller = $("reader-scroll-container");
+        requestAnimationFrame(() => {
+          if (typeof options.paragraphIndex === "number" && options.paragraphIndex > 0) {
+            const pEl = scroller.querySelector(`[data-p-idx="${options.paragraphIndex}"]`);
+            if (pEl) {
+              pEl.scrollIntoView({ block: "start" });
+            } else if (options.targetRatio) {
+              scroller.scrollTop = options.targetRatio * Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            } else {
+              scroller.scrollTop = 0;
+            }
+          } else if (options.targetRatio && options.targetRatio > 0) {
+            scroller.scrollTop = options.targetRatio * Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+          } else {
+            scroller.scrollTop = 0;
+          }
+          updateReaderStatusStrip();
+          scheduleReadingProgressSave();
+        });
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function renderChapterContent(chData) {
+    const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
+    const paragraphsHtml = (chData.paragraphs || [])
+      .map((p, idx) => `<p data-p-idx="${idx}">${escapeHtml(p)}</p>`)
+      .join("");
+
+    // Scroll DOM
+    $("scroll-book-title").textContent = bookTitle;
+    $("scroll-chapter-title").textContent = chData.title;
+    $("scroll-paragraphs").innerHTML = paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>';
+    $("btn-scroll-prev-chapter").disabled = chData.index <= 0;
+    $("btn-scroll-next-chapter").disabled = chData.index >= chData.chapter_count - 1;
+
+    // Paginated DOM
+    $("paged-top-caption").textContent = `${bookTitle} · ${chData.title}`;
+    $("paged-columns").innerHTML =
+      `<h2 class="paged-chapter-title">${escapeHtml(chData.title)}</h2>` +
+      (paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>');
+
+    // Callout Headers
+    $("callout-book-title").textContent = bookTitle;
+    $("callout-chapter-title").textContent = chData.title;
+    $("strip-chapter-name").textContent = chData.title;
+  }
+
+  function recalculatePagination(targetRatio = 0, jumpToLast = false) {
+    const viewport = $("paged-viewport");
+    const cols = $("paged-columns");
+    if (!viewport || !cols) return;
+
+    const pageW = Math.max(200, viewport.clientWidth);
+    const pageH = Math.max(200, viewport.clientHeight);
+    const gap = 32;
+
+    cols.style.width = `${pageW}px`;
+    cols.style.height = `${pageH}px`;
+    cols.style.columnWidth = `${pageW}px`;
+    cols.style.columnGap = `${gap}px`;
+
+    const totalScrollW = cols.scrollWidth;
+    const step = pageW + gap;
+    const totalPages = Math.max(1, Math.round((totalScrollW + gap) / step));
+
+    state.reader.pageStepPx = step;
+    state.reader.totalPages = totalPages;
+
+    if (jumpToLast) {
+      state.reader.pageIndex = totalPages - 1;
+    } else {
+      state.reader.pageIndex = Math.max(
+        0,
+        Math.min(totalPages - 1, Math.round(targetRatio * Math.max(0, totalPages - 1)))
+      );
+    }
+
+    applyPagedTransform();
+  }
+
+  function applyPagedTransform() {
+    const cols = $("paged-columns");
+    const offset = state.reader.pageIndex * state.reader.pageStepPx;
+    cols.style.transform = `translate3d(-${offset}px, 0, 0)`;
+    updateReaderStatusStrip();
+  }
+
+  function turnPage(delta) {
+    if (!state.reader.active || !state.reader.chapterData) return;
+    const nextIdx = state.reader.pageIndex + delta;
+    if (nextIdx >= 0 && nextIdx < state.reader.totalPages) {
+      state.reader.pageIndex = nextIdx;
+      applyPagedTransform();
+      scheduleReadingProgressSave();
+      return;
+    }
+    if (delta > 0) {
+      if (state.reader.chapterIndex < state.reader.chapters.length - 1) {
+        loadReaderChapter(state.reader.chapterIndex + 1, { targetRatio: 0 });
+      } else {
+        showToast("已是最后一章最后一页");
+      }
+    } else if (delta < 0) {
+      if (state.reader.chapterIndex > 0) {
+        loadReaderChapter(state.reader.chapterIndex - 1, { goLastPage: true });
+      } else {
+        showToast("已是第一章第一页");
+      }
+    }
+  }
+
+  function getCurrentPositionRatio() {
+    if (state.prefs.pageMode === "paginated") {
+      if (state.reader.totalPages <= 1) return 0;
+      return state.reader.pageIndex / (state.reader.totalPages - 1);
+    }
+    const scroller = $("reader-scroll-container");
+    const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+    if (maxScroll <= 0) return 0;
+    return Math.max(0, Math.min(1, scroller.scrollTop / maxScroll));
+  }
+
+  function getCurrentParagraphAndExcerpt() {
+    const chData = state.reader.chapterData;
+    if (!chData || !chData.paragraphs || !chData.paragraphs.length) {
+      return { paragraphIndex: 0, excerpt: "" };
+    }
+
+    if (state.prefs.pageMode === "scroll") {
+      const scroller = $("reader-scroll-container");
+      const topThreshold = scroller.getBoundingClientRect().top + 48;
+      const pNodes = scroller.querySelectorAll("[data-p-idx]");
+      for (const node of pNodes) {
+        const rect = node.getBoundingClientRect();
+        if (rect.bottom >= topThreshold) {
+          const idx = Number(node.dataset.pIdx) || 0;
+          return {
+            paragraphIndex: idx,
+            excerpt: (chData.paragraphs[idx] || "").slice(0, 88),
+          };
+        }
+      }
+    }
+
+    // Estimate paragraph index by ratio in paginated mode
+    const ratio = getCurrentPositionRatio();
+    const estIdx = Math.min(
+      chData.paragraphs.length - 1,
+      Math.max(0, Math.floor(ratio * chData.paragraphs.length))
+    );
+    return {
+      paragraphIndex: estIdx,
+      excerpt: (chData.paragraphs[estIdx] || "").slice(0, 88),
+    };
+  }
+
+  function computeOverallPercent() {
+    const totalCh = Math.max(1, state.reader.chapters.length);
+    const ratio = getCurrentPositionRatio();
+    const pct = ((state.reader.chapterIndex + ratio) / totalCh) * 100;
+    return Math.max(0, Math.min(100, Number(pct.toFixed(1))));
+  }
+
+  function updateReaderStatusStrip() {
+    const overall = computeOverallPercent();
+    if (state.prefs.pageMode === "paginated") {
+      $("strip-progress-info").textContent = `第 ${state.reader.pageIndex + 1}/${state.reader.totalPages} 页 · 总进度 ${overall}%`;
+    } else {
+      const intra = Math.round(getCurrentPositionRatio() * 100);
+      $("strip-progress-info").textContent = `本章 ${intra}% · 总进度 ${overall}%`;
+    }
+    updateCalloutProgressDock();
+  }
+
+  function updateCalloutProgressDock() {
+    const totalCh = Math.max(1, state.reader.chapters.length);
+    const slider = $("slider-chapter-progress");
+    slider.max = String(Math.max(0, totalCh - 1));
+    slider.value = String(state.reader.chapterIndex);
+    $("dock-progress-label").textContent = `第 ${state.reader.chapterIndex + 1} / ${totalCh} 章 · 总进度 ${computeOverallPercent()}%`;
+    $("btn-dock-prev-chapter").disabled = state.reader.chapterIndex <= 0;
+    $("btn-dock-next-chapter").disabled = state.reader.chapterIndex >= totalCh - 1;
+  }
+
+  function scheduleReadingProgressSave() {
+    if (state.reader.progressTimer) {
+      clearTimeout(state.reader.progressTimer);
+    }
+    state.reader.progressTimer = setTimeout(() => {
+      flushReadingProgressNow();
+    }, 900);
+  }
+
+  async function flushReadingProgressNow() {
+    if (state.reader.progressTimer) {
+      clearTimeout(state.reader.progressTimer);
+      state.reader.progressTimer = null;
+    }
+    if (!state.reader.active || !state.reader.book || !state.reader.chapterData) return;
+
+    const { paragraphIndex } = getCurrentParagraphAndExcerpt();
+    const payload = {
+      chapter_index: state.reader.chapterIndex,
+      chapter_title: state.reader.chapterData.raw_title || state.reader.chapterData.title || "",
+      position_ratio: getCurrentPositionRatio(),
+      paragraph_index: paragraphIndex,
+      overall_percent: computeOverallPercent(),
+    };
+
+    try {
+      const res = await apiRequest(`/api/books/${state.reader.book.id}/progress`, {
+        method: "PUT",
+        body: payload,
+      });
+      if (state.reader.book) {
+        state.reader.book.progress = res.progress;
+        if (state.reader.book.reading_status === "unread") {
+          state.reader.book.reading_status = "reading";
+          renderReaderBookControls();
+        }
+      }
+    } catch (_err) {
+      // Silent background progress sync
+    }
+  }
+
+  // --- Center-Tap Callout Menu Management ---
+  function toggleReaderCalloutMenu() {
+    if (state.reader.menuOpen) {
+      closeReaderCalloutMenu();
+    } else {
+      openReaderCalloutMenu();
+    }
+  }
+
+  function openReaderCalloutMenu(defaultPanel = null) {
+    state.reader.menuOpen = true;
+    $("reader-menu-overlay").classList.remove("hidden");
+    renderReaderBookControls();
+    updateCalloutProgressDock();
+    switchCalloutSubpanel(defaultPanel);
+  }
+
+  function closeReaderCalloutMenu() {
+    state.reader.menuOpen = false;
+    state.reader.activePanel = null;
+    $("reader-menu-overlay").classList.add("hidden");
+    $("callout-subpanel").classList.add("hidden");
+    document.querySelectorAll(".callout-tab-btn").forEach((b) => b.classList.remove("active"));
+  }
+
+  function switchCalloutSubpanel(panelName) {
+    if (!panelName || state.reader.activePanel === panelName) {
+      state.reader.activePanel = null;
+      $("callout-subpanel").classList.add("hidden");
+      document.querySelectorAll(".callout-tab-btn").forEach((b) => b.classList.remove("active"));
+      return;
+    }
+
+    state.reader.activePanel = panelName;
+    $("callout-subpanel").classList.remove("hidden");
+    ["toc", "tags", "bookmarks", "settings"].forEach((p) => {
+      $(`panel-${p}`).classList.toggle("hidden", p !== panelName);
+    });
+    document.querySelectorAll(".callout-tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.panel === panelName);
+    });
+
+    if (panelName === "toc") {
+      const activeEl = $("toc-list").querySelector(".toc-item.active");
+      if (activeEl) activeEl.scrollIntoView({ block: "center" });
+    } else if (panelName === "tags") {
+      renderReaderBookControls();
+    } else if (panelName === "bookmarks") {
+      renderBookmarksList();
+    }
+  }
+
+  function renderTocList() {
+    const chapters = state.reader.chapters || [];
+    $("toc-total-count").textContent = String(chapters.length);
+
+    const kw = state.reader.tocFilter.trim().toLowerCase();
+    let list = chapters.filter((c) => !kw || c.title.toLowerCase().includes(kw));
+    if (state.reader.tocReversed) {
+      list = [...list].reverse();
+    }
+
+    $("toc-list").innerHTML = list
+      .map(
+        (c) => `
+        <button type="button" class="toc-item ${c.index === state.reader.chapterIndex ? "active" : ""}" data-jump-chapter="${c.index}">
+          <span>${escapeHtml(c.title)}</span>
+          <small class="muted-text">#${c.index + 1}</small>
+        </button>`
+      )
+      .join("");
+  }
+
+  function renderReaderBookControls() {
+    const book = state.reader.book;
+    if (!book) return;
+
+    // Prominent "已整理" switch in both top bar and tags subpanel
+    const orgText = book.organized ? "✓ 已整理" : "待整理";
+    ["btn-callout-organized", "btn-panel-organized"].forEach((id) => {
+      const btn = $(id);
+      btn.textContent = orgText;
+      btn.classList.toggle("is-organized", Boolean(book.organized));
+    });
+
+    const favBtn = $("btn-panel-favorite");
+    favBtn.textContent = book.is_favorite ? "★ 已收藏" : "☆ 收藏";
+    favBtn.classList.toggle("active", Boolean(book.is_favorite));
+
+    document.querySelectorAll("[data-rstatus]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.rstatus === book.reading_status);
+    });
+
+    // Stars
+    $("reader-rating-stars").innerHTML = [1, 2, 3, 4, 5]
+      .map(
+        (n) =>
+          `<button type="button" class="star-btn ${n <= (book.rating || 0) ? "lit" : ""}" data-reader-rate="${n}" title="${n}星">★</button>`
+      )
+      .join("");
+
+    // Current book tags
+    const currentTags = book.tags || [];
+    const currentIds = new Set(currentTags.map((t) => t.id));
+    $("reader-current-tags").innerHTML = currentTags.length
+      ? currentTags
+          .map(
+            (t) =>
+              `<button type="button" class="tag-chip state-include" data-detach-reader-tag="${t.id}" title="点击移除标签">
+                ${formatTagChipHtml(t)} <span>×</span>
+              </button>`
+          )
+          .join("")
+      : '<span class="muted-text">尚未打标签，可点击下方胶囊或直接新建</span>';
+
+    // Frequent / Recent tags sorted by last_used_at & use_count
+    const sortedTags = [...state.tags].sort((a, b) => {
+      const luA = a.last_used_at || "";
+      const luB = b.last_used_at || "";
+      if (luA !== luB) return luB.localeCompare(luA);
+      return (b.use_count || 0) - (a.use_count || 0);
+    });
+
+    $("reader-recent-tags").innerHTML = sortedTags.length
+      ? sortedTags
+          .slice(0, 24)
+          .map((t) => {
+            const attached = currentIds.has(t.id);
+            return `<button type="button" class="tag-chip ${attached ? "state-include" : ""}" data-toggle-reader-tag="${t.id}">
+              ${formatTagChipHtml(t, attached ? "✓ " : "+ ")}
+            </button>`;
+          })
+          .join("")
+      : '<span class="muted-text">暂无历史标签</span>';
+
+    $("tab-bookmark-count").textContent = state.reader.bookmarks.length
+      ? `(${state.reader.bookmarks.length})`
+      : "";
+  }
+
+  function renderBookmarksList() {
+    const list = state.reader.bookmarks || [];
+    $("tab-bookmark-count").textContent = list.length ? `(${list.length})` : "";
+    const wrap = $("bookmarks-list");
+
+    if (!list.length) {
+      wrap.innerHTML = '<p class="muted-text">当前书目暂无书签。可点击顶部「+ 书签」或在上方输入简短备注后添加。</p>';
+      return;
+    }
+
+    wrap.innerHTML = list
+      .map((bm) => {
+        const chTitle = bm.display_chapter_title || bm.chapter_title || `第 ${bm.chapter_index + 1} 章`;
+        const excerpt = bm.display_excerpt || bm.excerpt || "";
+        return `
+        <div class="bookmark-card">
+          <div class="bookmark-card-top">
+            <button type="button" class="bookmark-jump-btn" data-jump-bookmark="${bm.id}">
+              ${escapeHtml(chTitle)} · ${Math.round((bm.position_ratio || 0) * 100)}%
+            </button>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-sm btn-outline" data-edit-bookmark="${bm.id}">备注</button>
+              <button type="button" class="btn btn-sm btn-outline" style="color:var(--danger)" data-del-bookmark="${bm.id}">删除</button>
+            </div>
+          </div>
+          ${bm.note ? `<div class="bookmark-note">备注：${escapeHtml(bm.note)}</div>` : ""}
+          ${excerpt ? `<div class="bookmark-excerpt">“${escapeHtml(excerpt)}”</div>` : ""}
+        </div>`;
+      })
+      .join("");
+  }
+
+  async function addCurrentPositionBookmark(noteText = "") {
+    if (!state.reader.active || !state.reader.book || !state.reader.chapterData) return;
+    const { paragraphIndex, excerpt } = getCurrentParagraphAndExcerpt();
+    const ratio = getCurrentPositionRatio();
+
+    try {
+      await apiRequest(`/api/books/${state.reader.book.id}/bookmarks`, {
+        method: "POST",
+        body: {
+          chapter_index: state.reader.chapterIndex,
+          chapter_title: state.reader.chapterData.raw_title || state.reader.chapterData.title || "",
+          paragraph_index: paragraphIndex,
+          position_ratio: ratio,
+          excerpt,
+          note: noteText.trim(),
+        },
+      });
+      await reloadReaderBookmarks();
+      showToast("书签已保存");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function reloadReaderBookmarks() {
+    if (!state.reader.book) return;
+    const params = new URLSearchParams({
+      simplified: String(isSimplifiedActive()),
+      mode: activeOpenccMode(),
+    });
+    const data = await apiRequest(`/api/books/${state.reader.book.id}/bookmarks?${params.toString()}`);
+    state.reader.bookmarks = data.items || [];
+    state.reader.book.bookmark_count = state.reader.bookmarks.length;
+    renderBookmarksList();
+  }
+
+  async function switchSimplifiedProfile(newProfile) {
+    state.prefs.openccProfile = newProfile;
+    if (newProfile !== "raw") {
+      state.prefs.lastSimplifiedMode = newProfile;
+    }
+    savePrefs();
+    applyVisualPrefs();
+
+    if (state.reader.active && state.reader.book) {
+      const currentRatio = getCurrentPositionRatio();
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const tocData = await apiRequest(`/api/books/${state.reader.book.id}/toc?${params.toString()}`);
+      state.reader.book = tocData.book;
+      state.reader.chapters = tocData.chapters || [];
+      state.reader.bookmarks = tocData.bookmarks || [];
+      renderTocList();
+      renderBookmarksList();
+      await loadReaderChapter(state.reader.chapterIndex, { targetRatio: currentRatio });
+      loadTags();
+    } else {
+      await Promise.all([loadTags(), loadBooks()]);
+    }
+  }
+
+  // =========================================================
+  // Event Listeners Binding
+  // =========================================================
+  function bindEvents() {
+    // Global Simplified / Original quick toggle
+    const toggleSimplifiedQuick = () => {
+      const next = isSimplifiedActive() ? "raw" : state.prefs.lastSimplifiedMode || "tw2sp";
+      switchSimplifiedProfile(next);
+      showToast(next === "raw" ? "已切换为「原文」显示" : "已开启「繁体转简体」");
+    };
+    $("btn-global-simplified").addEventListener("click", toggleSimplifiedQuick);
+    $("btn-callout-simplified").addEventListener("click", toggleSimplifiedQuick);
+
+    // View mode (grid vs compact list)
+    $("btn-view-mode").addEventListener("click", () => {
+      state.prefs.bookshelfView = state.prefs.bookshelfView === "grid" ? "list" : "grid";
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    // Scan Library
+    $("btn-scan-library").addEventListener("click", async () => {
+      const btn = $("btn-scan-library");
+      btn.disabled = true;
+      btn.textContent = "扫描中...";
+      try {
+        const res = await apiRequest("/api/library/scan", { method: "POST" });
+        const s = res.scan;
+        showToast(
+          `扫描完成：新增 ${s.added}，重命名保留 ${s.relinked}，更新 ${s.updated}，未变 ${s.unchanged}`,
+          3400
+        );
+        state.page = 1;
+        await refreshAllBookshelfData();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "扫描书库";
+      }
+    });
+
+    // Search input (debounced)
+    let searchTimer = null;
+    $("search-input").addEventListener("input", (e) => {
+      const val = e.target.value;
+      $("btn-clear-search").classList.toggle("hidden", !val);
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.filters.q = val;
+        state.page = 1;
+        loadBooks();
+      }, 240);
+    });
+
+    $("btn-clear-search").addEventListener("click", () => {
+      $("search-input").value = "";
+      $("btn-clear-search").classList.add("hidden");
+      state.filters.q = "";
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Sort
+    $("sort-select").addEventListener("change", (e) => {
+      state.filters.sort = e.target.value;
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Organized filter pills
+    $("filter-organized-group").addEventListener("click", (e) => {
+      const pill = e.target.closest("[data-organized]");
+      if (!pill) return;
+      state.filters.organized = pill.dataset.organized;
+      document.querySelectorAll("#filter-organized-group .filter-pill").forEach((el) => {
+        el.classList.toggle("active", el === pill);
+      });
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Reading Status filter pills
+    $("filter-status-group").addEventListener("click", (e) => {
+      const pill = e.target.closest("[data-status]");
+      if (!pill) return;
+      state.filters.readingStatus = pill.dataset.status;
+      document.querySelectorAll("#filter-status-group .filter-pill").forEach((el) => {
+        el.classList.toggle("active", el === pill);
+      });
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Quick Favorite / Untagged / Rating filters
+    $("filter-favorite-btn").addEventListener("click", () => {
+      state.filters.favorite = !state.filters.favorite;
+      $("filter-favorite-btn").classList.toggle("active", state.filters.favorite);
+      state.page = 1;
+      loadBooks();
+    });
+
+    $("filter-untagged-btn").addEventListener("click", () => {
+      state.filters.untagged = !state.filters.untagged;
+      $("filter-untagged-btn").classList.toggle("active", state.filters.untagged);
+      state.page = 1;
+      loadBooks();
+    });
+
+    $("filter-rating-select").addEventListener("change", (e) => {
+      state.filters.minRating = Number(e.target.value) || 0;
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Multi-Tag AND / NOT Tri-state Click
+    $("tag-filter-list").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-filter-tag-id]");
+      if (!chip) return;
+      const tid = Number(chip.dataset.filterTagId);
+      if (state.filters.includeTags.has(tid)) {
+        state.filters.includeTags.delete(tid);
+        state.filters.excludeTags.add(tid);
+      } else if (state.filters.excludeTags.has(tid)) {
+        state.filters.excludeTags.delete(tid);
+      } else {
+        state.filters.includeTags.add(tid);
+      }
+      renderTagFilterBar();
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Reset all filters
+    $("btn-reset-filters").addEventListener("click", () => {
+      state.filters.q = "";
+      state.filters.organized = "all";
+      state.filters.readingStatus = "all";
+      state.filters.favorite = false;
+      state.filters.untagged = false;
+      state.filters.minRating = 0;
+      state.filters.includeTags.clear();
+      state.filters.excludeTags.clear();
+
+      $("search-input").value = "";
+      $("btn-clear-search").classList.add("hidden");
+      $("filter-rating-select").value = "0";
+      $("filter-favorite-btn").classList.remove("active");
+      $("filter-untagged-btn").classList.remove("active");
+      document.querySelectorAll("#filter-organized-group .filter-pill").forEach((el) => {
+        el.classList.toggle("active", el.dataset.organized === "all");
+      });
+      document.querySelectorAll("#filter-status-group .filter-pill").forEach((el) => {
+        el.classList.toggle("active", el.dataset.status === "all");
+      });
+      renderTagFilterBar();
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Bookshelf card delegated actions
+    $("books-container").addEventListener("click", (e) => {
+      const openBtn = e.target.closest("[data-open-book]");
+      if (openBtn) {
+        openBookInReader(Number(openBtn.dataset.openBook));
+        return;
+      }
+
+      const orgBtn = e.target.closest("[data-toggle-organized]");
+      if (orgBtn) {
+        toggleBookOrganized(Number(orgBtn.dataset.toggleOrganized));
+        return;
+      }
+
+      const favBtn = e.target.closest("[data-toggle-fav]");
+      if (favBtn) {
+        toggleBookFavorite(Number(favBtn.dataset.toggleFav));
+        return;
+      }
+
+      const editBtn = e.target.closest("[data-edit-book]");
+      if (editBtn) {
+        openEditBookModal(Number(editBtn.dataset.editBook));
+        return;
+      }
+
+      const tagPill = e.target.closest("[data-quick-filter-tag]");
+      if (tagPill) {
+        const tid = Number(tagPill.dataset.quickFilterTag);
+        state.filters.excludeTags.delete(tid);
+        state.filters.includeTags.add(tid);
+        renderTagFilterBar();
+        state.page = 1;
+        loadBooks();
+      }
+    });
+
+    $("books-container").addEventListener("change", (e) => {
+      const statusSel = e.target.closest("[data-change-status]");
+      if (statusSel) {
+        changeBookStatus(Number(statusSel.dataset.changeStatus), statusSel.value);
+        return;
+      }
+
+      const cb = e.target.closest("[data-select-book]");
+      if (cb) {
+        const bid = Number(cb.dataset.selectBook);
+        if (cb.checked) state.selectedBookIds.add(bid);
+        else state.selectedBookIds.delete(bid);
+        $("batch-selected-count").textContent = String(state.selectedBookIds.size);
+      }
+    });
+
+    // Pagination
+    $("btn-page-prev").addEventListener("click", () => {
+      if (state.page > 1) {
+        state.page -= 1;
+        loadBooks();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
+
+    $("btn-page-next").addEventListener("click", () => {
+      const totalPages = Math.ceil(state.totalBooks / state.pageSize);
+      if (state.page < totalPages) {
+        state.page += 1;
+        loadBooks();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    });
+
+    // Batch mode controls
+    $("btn-toggle-batch").addEventListener("click", () => {
+      state.batchMode = !state.batchMode;
+      state.selectedBookIds.clear();
+      $("batch-toolbar").classList.toggle("hidden", !state.batchMode);
+      $("btn-toggle-batch").classList.toggle("btn-primary", state.batchMode);
+      $("btn-toggle-batch").classList.toggle("btn-outline", !state.batchMode);
+      renderBookshelf();
+    });
+
+    $("btn-batch-select-all").addEventListener("click", () => {
+      state.books.forEach((b) => state.selectedBookIds.add(b.id));
+      renderBookshelf();
+    });
+
+    $("btn-batch-clear").addEventListener("click", () => {
+      state.selectedBookIds.clear();
+      renderBookshelf();
+    });
+
+    async function runBatchPayload(payload, successMsg) {
+      if (state.selectedBookIds.size === 0) {
+        showToast("请先勾选书目");
+        return;
+      }
+      try {
+        await apiRequest("/api/books/batch", {
+          method: "POST",
+          body: {
+            book_ids: Array.from(state.selectedBookIds),
+            ...payload,
+          },
+        });
+        showToast(successMsg);
+        await refreshAllBookshelfData();
+      } catch (err) {
+        showToast(err.message);
+      }
+    }
+
+    $("btn-batch-org-true").addEventListener("click", () =>
+      runBatchPayload({ organized: true }, "已批量标记为「已整理」")
+    );
+    $("btn-batch-org-false").addEventListener("click", () =>
+      runBatchPayload({ organized: false }, "已批量设为「待整理」")
+    );
+    $("btn-batch-fav").addEventListener("click", () =>
+      runBatchPayload({ is_favorite: true }, "已批量加入收藏")
+    );
+    $("batch-status-select").addEventListener("change", async (e) => {
+      const val = e.target.value;
+      if (!val) return;
+      e.target.value = "";
+      await runBatchPayload({ reading_status: val }, `已批量更新状态为「${STATUS_LABELS[val]}」`);
+    });
+
+    $("btn-batch-tags-modal").addEventListener("click", openBatchTagsModal);
+
+    $("batch-tags-picker").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-batch-op-tag]");
+      if (!chip) return;
+      const tid = Number(chip.dataset.batchOpTag);
+      const curr = state.batchTagOps.get(tid);
+      if (!curr) state.batchTagOps.set(tid, "add");
+      else if (curr === "add") state.batchTagOps.set(tid, "remove");
+      else state.batchTagOps.delete(tid);
+      renderBatchTagsPicker();
+    });
+
+    $("btn-apply-batch-tags").addEventListener("click", async () => {
+      const addIds = [];
+      const removeIds = [];
+      state.batchTagOps.forEach((op, tid) => {
+        if (op === "add") addIds.push(tid);
+        if (op === "remove") removeIds.push(tid);
+      });
+      if (!addIds.length && !removeIds.length) {
+        closeModal("modal-batch-tags");
+        return;
+      }
+      await runBatchPayload(
+        { add_tag_ids: addIds, remove_tag_ids: removeIds },
+        "批量标签更新已完成"
+      );
+      closeModal("modal-batch-tags");
+    });
+
+    // Modal close buttons & backdrop click
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    });
+    document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) backdrop.classList.add("hidden");
+      });
+    });
+
+    // Tag Manager Modal
+    $("btn-open-tag-manager").addEventListener("click", () => {
+      renderTagManagerModal();
+      openModal("modal-tag-manager");
+    });
+
+    document.querySelectorAll(".chip-prefix").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const input = $("input-new-tag-name");
+        const prefix = chip.dataset.prefix;
+        if (!input.value.includes(":")) {
+          input.value = prefix + input.value;
+        }
+        input.focus();
+      });
+    });
+
+    $("form-create-tag").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = $("input-new-tag-name");
+      const name = input.value.trim();
+      if (!name) return;
+      try {
+        await apiRequest("/api/tags", { method: "POST", body: { name } });
+        input.value = "";
+        await Promise.all([loadTags(), loadStats()]);
+        renderTagManagerModal();
+        showToast("标签已创建");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("tag-manager-list").addEventListener("click", async (e) => {
+      const renameBtn = e.target.closest("[data-rename-tag]");
+      if (renameBtn) {
+        const tid = Number(renameBtn.dataset.renameTag);
+        const oldName = renameBtn.dataset.tagName || "";
+        const nextName = window.prompt("修改标签名称（支持 分类:名称 前缀）：", oldName);
+        if (!nextName || !nextName.trim() || nextName.trim() === oldName) return;
+        try {
+          await apiRequest(`/api/tags/${tid}`, {
+            method: "PATCH",
+            body: { name: nextName.trim() },
+          });
+          await refreshAllBookshelfData();
+          renderTagManagerModal();
+          showToast("标签已重命名");
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      const delBtn = e.target.closest("[data-delete-tag]");
+      if (delBtn) {
+        const tid = Number(delBtn.dataset.deleteTag);
+        if (!window.confirm("确定删除该标签吗？（不会删除书目文件本身）")) return;
+        try {
+          await apiRequest(`/api/tags/${tid}`, { method: "DELETE" });
+          state.filters.includeTags.delete(tid);
+          state.filters.excludeTags.delete(tid);
+          await refreshAllBookshelfData();
+          renderTagManagerModal();
+          showToast("标签已删除");
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+
+    // Edit Book Modal
+    $("edit-book-tags-picker").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-edit-pick-tag]");
+      if (!chip) return;
+      const tid = Number(chip.dataset.editPickTag);
+      if (state.editModalSelectedTags.has(tid)) state.editModalSelectedTags.delete(tid);
+      else state.editModalSelectedTags.add(tid);
+      renderEditBookTagsPicker();
+    });
+
+    $("btn-edit-book-add-tag").addEventListener("click", async () => {
+      const input = $("edit-book-quick-tag");
+      const name = input.value.trim();
+      if (!name) return;
+      try {
+        const res = await apiRequest("/api/tags", { method: "POST", body: { name } });
+        input.value = "";
+        await loadTags();
+        state.editModalSelectedTags.add(res.tag.id);
+        renderEditBookTagsPicker();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("form-edit-book").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const bookId = Number($("edit-book-id").value);
+      if (!bookId) return;
+      try {
+        await apiRequest(`/api/books/${bookId}`, {
+          method: "PATCH",
+          body: {
+            title: $("edit-book-title").value.trim(),
+            author: $("edit-book-author").value.trim(),
+            reading_status: $("edit-book-status").value,
+            rating: Number($("edit-book-rating").value) || 0,
+            organized: $("edit-book-organized").checked,
+            is_favorite: $("edit-book-favorite").checked,
+            tag_ids: Array.from(state.editModalSelectedTags),
+          },
+        });
+        closeModal("modal-edit-book");
+        await refreshAllBookshelfData();
+        showToast("书目信息已保存");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // =========================================================
+    // Reader Interactions & Center-Tap Callout Menu
+    // =========================================================
+    $("btn-reader-back").addEventListener("click", closeReaderToBookshelf);
+    $("callout-dismiss-zone").addEventListener("click", closeReaderCalloutMenu);
+    $("btn-scroll-open-menu").addEventListener("click", () => openReaderCalloutMenu("toc"));
+
+    // Scroll mode center-tap detection (avoiding misfire on text selection, drag scroll, or button clicks)
+    let scrollTapStart = null;
+    $("reader-scroll-container").addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button, a, input, select")) return;
+      scrollTapStart = { x: e.clientX, y: e.clientY, time: Date.now() };
+    });
+
+    $("reader-scroll-container").addEventListener("pointerup", (e) => {
+      if (!scrollTapStart) return;
+      const dx = Math.abs(e.clientX - scrollTapStart.x);
+      const dy = Math.abs(e.clientY - scrollTapStart.y);
+      const dt = Date.now() - scrollTapStart.time;
+      scrollTapStart = null;
+
+      if (dx > 12 || dy > 12 || dt > 450) return;
+      const sel = window.getSelection();
+      if (sel && sel.toString().trim().length > 0) return;
+
+      // Center vertical & horizontal reading zone opens callout menu
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const rx = e.clientX / vw;
+      const ry = e.clientY / vh;
+      if (rx >= 0.2 && rx <= 0.8 && ry >= 0.22 && ry <= 0.78) {
+        toggleReaderCalloutMenu();
+      }
+    });
+
+    $("reader-scroll-container").addEventListener(
+      "scroll",
+      () => {
+        if (!state.reader.active || state.prefs.pageMode !== "scroll") return;
+        updateReaderStatusStrip();
+        scheduleReadingProgressSave();
+      },
+      { passive: true }
+    );
+
+    // Paginated mode tap & horizontal swipe gesture
+    let pagedTouchStart = null;
+    $("reader-paged-container").addEventListener("pointerdown", (e) => {
+      pagedTouchStart = { x: e.clientX, y: e.clientY, time: Date.now() };
+    });
+
+    $("reader-paged-container").addEventListener("pointerup", (e) => {
+      if (!pagedTouchStart) return;
+      const dx = e.clientX - pagedTouchStart.x;
+      const dy = e.clientY - pagedTouchStart.y;
+      const dt = Date.now() - pagedTouchStart.time;
+      pagedTouchStart = null;
+
+      // Horizontal swipe
+      if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        if (dx < 0) turnPage(1);
+        else turnPage(-1);
+        return;
+      }
+
+      // Clean tap: Left 32% -> Prev, Center 36% -> Callout Menu, Right 32% -> Next
+      if (Math.abs(dx) <= 14 && Math.abs(dy) <= 14 && dt < 500) {
+        const ratioX = e.clientX / Math.max(1, window.innerWidth);
+        if (ratioX < 0.32) {
+          turnPage(-1);
+        } else if (ratioX > 0.68) {
+          turnPage(1);
+        } else {
+          toggleReaderCalloutMenu();
+        }
+      }
+    });
+
+    // Keyboard navigation in Reader
+    window.addEventListener("keydown", (e) => {
+      if (!state.reader.active) return;
+      if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+
+      if (e.key === "Escape" && state.reader.menuOpen) {
+        closeReaderCalloutMenu();
+        return;
+      }
+
+      if (state.prefs.pageMode === "paginated" && !state.reader.menuOpen) {
+        if (e.key === "ArrowRight" || e.key === "PageDown" || e.key === " ") {
+          e.preventDefault();
+          turnPage(1);
+        } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+          e.preventDefault();
+          turnPage(-1);
+        }
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      if (state.reader.active && state.prefs.pageMode === "paginated") {
+        recalculatePagination(getCurrentPositionRatio());
+      }
+    });
+
+    // Chapter Prev / Next buttons & slider
+    const goPrevChapter = () => {
+      if (state.reader.chapterIndex > 0) {
+        loadReaderChapter(state.reader.chapterIndex - 1, { targetRatio: 0 });
+      }
+    };
+    const goNextChapter = () => {
+      if (state.reader.chapterIndex < state.reader.chapters.length - 1) {
+        loadReaderChapter(state.reader.chapterIndex + 1, { targetRatio: 0 });
+      }
+    };
+
+    $("btn-scroll-prev-chapter").addEventListener("click", goPrevChapter);
+    $("btn-scroll-next-chapter").addEventListener("click", goNextChapter);
+    $("btn-dock-prev-chapter").addEventListener("click", goPrevChapter);
+    $("btn-dock-next-chapter").addEventListener("click", goNextChapter);
+
+    $("slider-chapter-progress").addEventListener("input", (e) => {
+      const idx = Number(e.target.value) || 0;
+      const totalCh = Math.max(1, state.reader.chapters.length);
+      const ch = state.reader.chapters[idx];
+      $("dock-progress-label").textContent = `${ch ? ch.title : `第 ${idx + 1} 章`} (${idx + 1}/${totalCh})`;
+    });
+
+    $("slider-chapter-progress").addEventListener("change", (e) => {
+      const idx = Number(e.target.value) || 0;
+      loadReaderChapter(idx, { targetRatio: 0 });
+    });
+
+    // Callout Nav Tabs
+    document.querySelectorAll(".callout-tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchCalloutSubpanel(btn.dataset.panel));
+    });
+
+    // TOC Panel actions
+    $("toc-search-input").addEventListener("input", (e) => {
+      state.reader.tocFilter = e.target.value;
+      renderTocList();
+    });
+
+    $("btn-toc-reverse").addEventListener("click", () => {
+      state.reader.tocReversed = !state.reader.tocReversed;
+      $("btn-toc-reverse").textContent = state.reader.tocReversed ? "正序" : "倒序";
+      renderTocList();
+    });
+
+    $("toc-list").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-jump-chapter]");
+      if (!item) return;
+      const idx = Number(item.dataset.jumpChapter);
+      closeReaderCalloutMenu();
+      loadReaderChapter(idx, { targetRatio: 0 });
+    });
+
+    // Reader "已整理" switches, Favorite, Status, Rating, Quick Tags
+    const toggleReaderOrganized = () => {
+      if (state.reader.book) toggleBookOrganized(state.reader.book.id);
+    };
+    $("btn-callout-organized").addEventListener("click", toggleReaderOrganized);
+    $("btn-panel-organized").addEventListener("click", toggleReaderOrganized);
+
+    $("btn-panel-favorite").addEventListener("click", () => {
+      if (state.reader.book) toggleBookFavorite(state.reader.book.id);
+    });
+
+    $("reader-status-pills").addEventListener("click", (e) => {
+      const pill = e.target.closest("[data-rstatus]");
+      if (!pill || !state.reader.book) return;
+      changeBookStatus(state.reader.book.id, pill.dataset.rstatus);
+    });
+
+    $("reader-rating-stars").addEventListener("click", async (e) => {
+      const star = e.target.closest("[data-reader-rate]");
+      if (!star || !state.reader.book) return;
+      const clicked = Number(star.dataset.readerRate);
+      const nextRating = state.reader.book.rating === clicked ? 0 : clicked;
+      try {
+        const res = await apiRequest(`/api/books/${state.reader.book.id}`, {
+          method: "PATCH",
+          body: { rating: nextRating },
+        });
+        syncUpdatedBookInState(res.book);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("reader-current-tags").addEventListener("click", async (e) => {
+      const chip = e.target.closest("[data-detach-reader-tag]");
+      if (!chip || !state.reader.book) return;
+      const tid = Number(chip.dataset.detachReaderTag);
+      try {
+        const res = await apiRequest(`/api/books/${state.reader.book.id}/tags/${tid}`, {
+          method: "DELETE",
+        });
+        syncUpdatedBookInState(res.book);
+        await loadTags();
+        renderReaderBookControls();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("reader-recent-tags").addEventListener("click", async (e) => {
+      const chip = e.target.closest("[data-toggle-reader-tag]");
+      if (!chip || !state.reader.book) return;
+      const tid = Number(chip.dataset.toggleReaderTag);
+      const attached = (state.reader.book.tags || []).some((t) => t.id === tid);
+      try {
+        let res;
+        if (attached) {
+          res = await apiRequest(`/api/books/${state.reader.book.id}/tags/${tid}`, {
+            method: "DELETE",
+          });
+        } else {
+          res = await apiRequest(`/api/books/${state.reader.book.id}/tags`, {
+            method: "POST",
+            body: { tag_id: tid },
+          });
+        }
+        syncUpdatedBookInState(res.book);
+        await loadTags();
+        renderReaderBookControls();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("form-reader-new-tag").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.reader.book) return;
+      const input = $("input-reader-new-tag");
+      const name = input.value.trim();
+      if (!name) return;
+      try {
+        const res = await apiRequest(`/api/books/${state.reader.book.id}/tags`, {
+          method: "POST",
+          body: { name },
+        });
+        input.value = "";
+        syncUpdatedBookInState(res.book);
+        await loadTags();
+        renderReaderBookControls();
+        showToast(`已打上标签「${name}」`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // Bookmarks in Reader Callout Menu
+    $("btn-callout-quick-bookmark").addEventListener("click", () => {
+      addCurrentPositionBookmark("");
+    });
+
+    $("form-add-bookmark").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = $("input-bookmark-note");
+      await addCurrentPositionBookmark(input.value);
+      input.value = "";
+    });
+
+    $("bookmarks-list").addEventListener("click", async (e) => {
+      const jumpBtn = e.target.closest("[data-jump-bookmark]");
+      if (jumpBtn) {
+        const bmId = Number(jumpBtn.dataset.jumpBookmark);
+        const bm = state.reader.bookmarks.find((x) => x.id === bmId);
+        if (!bm) return;
+        closeReaderCalloutMenu();
+        await loadReaderChapter(bm.chapter_index, {
+          targetRatio: bm.position_ratio || 0,
+          paragraphIndex: bm.paragraph_index || 0,
+        });
+        showToast("已跳转至书签位置");
+        return;
+      }
+
+      const editBtn = e.target.closest("[data-edit-bookmark]");
+      if (editBtn && state.reader.book) {
+        const bmId = Number(editBtn.dataset.editBookmark);
+        const bm = state.reader.bookmarks.find((x) => x.id === bmId);
+        if (!bm) return;
+        const nextNote = window.prompt("编辑书签备注：", bm.note || "");
+        if (nextNote === null) return;
+        try {
+          await apiRequest(`/api/books/${state.reader.book.id}/bookmarks/${bmId}`, {
+            method: "PATCH",
+            body: { note: nextNote },
+          });
+          await reloadReaderBookmarks();
+          showToast("书签备注已更新");
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      const delBtn = e.target.closest("[data-del-bookmark]");
+      if (delBtn && state.reader.book) {
+        const bmId = Number(delBtn.dataset.delBookmark);
+        try {
+          await apiRequest(`/api/books/${state.reader.book.id}/bookmarks/${bmId}`, {
+            method: "DELETE",
+          });
+          await reloadReaderBookmarks();
+          showToast("书签已删除");
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+
+    // Eye-Care Themes & Typography Settings Controls
+    $("theme-swatches").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-set-theme]");
+      if (!btn) return;
+      state.prefs.theme = btn.dataset.setTheme;
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    $("slider-dimmer").addEventListener("input", (e) => {
+      state.prefs.dimmer = Number(e.target.value) || 0;
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    $("page-mode-group").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-pagemode]");
+      if (!btn) return;
+      const ratio = getCurrentPositionRatio();
+      state.prefs.pageMode = btn.dataset.pagemode;
+      savePrefs();
+      applyVisualPrefs();
+      if (state.prefs.pageMode === "paginated") {
+        recalculatePagination(ratio);
+      } else {
+        const scroller = $("reader-scroll-container");
+        scroller.scrollTop = ratio * Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      }
+    });
+
+    $("select-opencc-profile").addEventListener("change", (e) => {
+      switchSimplifiedProfile(e.target.value);
+    });
+
+    $("font-family-group").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-font]");
+      if (!btn) return;
+      state.prefs.fontFamily = btn.dataset.font;
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    const setFontSize = (sz) => {
+      state.prefs.fontSize = Math.max(14, Math.min(32, sz));
+      savePrefs();
+      applyVisualPrefs();
+    };
+    $("slider-fontsize").addEventListener("input", (e) => setFontSize(Number(e.target.value)));
+    $("btn-font-dec").addEventListener("click", () => setFontSize(state.prefs.fontSize - 1));
+    $("btn-font-inc").addEventListener("click", () => setFontSize(state.prefs.fontSize + 1));
+
+    $("slider-lineheight").addEventListener("input", (e) => {
+      state.prefs.lineHeight = Number(e.target.value);
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    $("slider-paragap").addEventListener("input", (e) => {
+      state.prefs.paraGap = Number(e.target.value);
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    $("slider-paddingx").addEventListener("input", (e) => {
+      state.prefs.paddingX = Number(e.target.value);
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    $("checkbox-indent").addEventListener("change", (e) => {
+      state.prefs.firstLineIndent = e.target.checked;
+      savePrefs();
+      applyVisualPrefs();
+    });
+
+    // Save reading progress on page visibility hidden / unload
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushReadingProgressNow();
+      }
+    });
+  }
+
+  function registerLocalServiceWorker() {
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("/sw.js").catch(() => {
+          // Non-HTTPS LAN IP contexts may skip SW registration gracefully
+        });
+      });
+    }
+  }
+
+  // --- Bootstrap ---
+  applyVisualPrefs();
+  bindEvents();
+  registerLocalServiceWorker();
+  refreshAllBookshelfData();
+})();

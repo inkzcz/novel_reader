@@ -1,0 +1,425 @@
+"""FastAPI application entry point for novel_reader."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app.config import Settings, load_settings
+from app.converter import to_simplified
+from app.db import Database
+from app.parser import BookParserService
+from app.repository import BookRepository
+from app.scanner import LibraryScanner
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class TagCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=48)
+    color: str = Field(default="", max_length=24)
+
+
+class TagUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=48)
+    color: str | None = Field(default=None, max_length=24)
+
+
+class BookUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    author: str | None = Field(default=None, max_length=100)
+    organized: bool | None = None
+    reading_status: str | None = None
+    rating: int | None = Field(default=None, ge=0, le=5)
+    is_favorite: bool | None = None
+    tag_ids: list[int] | None = None
+
+
+class BookAttachTagRequest(BaseModel):
+    tag_id: int | None = None
+    name: str | None = Field(default=None, max_length=48)
+    color: str = Field(default="", max_length=24)
+
+
+class BatchBooksUpdateRequest(BaseModel):
+    book_ids: list[int] = Field(..., min_length=1)
+    organized: bool | None = None
+    reading_status: str | None = None
+    is_favorite: bool | None = None
+    rating: int | None = Field(default=None, ge=0, le=5)
+    add_tag_ids: list[int] | None = None
+    remove_tag_ids: list[int] | None = None
+
+
+class ReadingProgressRequest(BaseModel):
+    chapter_index: int = Field(default=0, ge=0)
+    chapter_title: str = Field(default="", max_length=160)
+    position_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    paragraph_index: int = Field(default=0, ge=0)
+    overall_percent: float = Field(default=0.0, ge=0.0, le=100.0)
+
+
+class BookmarkCreateRequest(BaseModel):
+    chapter_index: int = Field(..., ge=0)
+    chapter_title: str = Field(default="", max_length=160)
+    paragraph_index: int = Field(default=0, ge=0)
+    position_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    excerpt: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=200)
+
+
+class BookmarkNoteUpdateRequest(BaseModel):
+    note: str = Field(default="", max_length=200)
+
+
+def _parse_csv_ints(raw: str) -> list[int]:
+    if not raw or not raw.strip():
+        return []
+    out: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            val = int(part)
+            if val > 0:
+                out.append(val)
+        except ValueError:
+            continue
+    return out
+
+
+def create_app(custom_settings: Settings | None = None) -> FastAPI:
+    settings = custom_settings or load_settings()
+    settings.novels_dir.mkdir(parents=True, exist_ok=True)
+    settings.app_dir.mkdir(parents=True, exist_ok=True)
+    settings.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    db = Database(settings.db_path)
+    repo = BookRepository(db)
+    scanner = LibraryScanner(db, settings.novels_dir)
+    parser = BookParserService(
+        novels_dir=settings.novels_dir,
+        cache_dir=settings.cache_dir,
+        filter_forum_lines=settings.filter_forum_lines,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        db.init_schema()
+        if settings.scan_on_startup == "always":
+            scanner.scan()
+        elif settings.scan_on_startup == "auto" and repo.count_books() == 0:
+            scanner.scan()
+        yield
+
+    application = FastAPI(
+        title="novel_reader",
+        description="轻量级本地文档/小说库管理与移动端护眼阅读器",
+        version=settings.app_version,
+        lifespan=lifespan,
+        docs_url="/api/docs",
+        redoc_url=None,
+    )
+
+    application.state.settings = settings
+    application.state.db = db
+    application.state.repo = repo
+    application.state.scanner = scanner
+    application.state.parser = parser
+
+    # --- API Routes ---
+
+    @application.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": settings.app_version,
+            "book_count": repo.count_books(),
+        }
+
+    @application.get("/api/library/stats")
+    def library_stats() -> dict[str, Any]:
+        return repo.get_library_stats()
+
+    @application.post("/api/library/scan")
+    def scan_library() -> dict[str, Any]:
+        scan_result = scanner.scan()
+        stats = repo.get_library_stats()
+        return {"scan": scan_result, "stats": stats}
+
+    @application.delete("/api/library/missing")
+    def purge_missing() -> dict[str, Any]:
+        removed = repo.purge_missing_books()
+        return {"removed": removed, "stats": repo.get_library_stats()}
+
+    @application.get("/api/tags")
+    def list_tags(
+        q: str = Query(default=""),
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        items = repo.list_tags(q=q, simplified=simplified, opencc_mode=mode)
+        return {"items": items}
+
+    @application.post("/api/tags", status_code=201)
+    def create_tag(req: TagCreateRequest) -> dict[str, Any]:
+        try:
+            tag = repo.create_or_get_tag(req.name, color=req.color)
+            return {"tag": tag}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.patch("/api/tags/{tag_id}")
+    def update_tag(tag_id: int, req: TagUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = repo.update_tag(tag_id, name=req.name, color=req.color)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="Tag 不存在。")
+        return {"tag": updated}
+
+    @application.delete("/api/tags/{tag_id}")
+    def delete_tag(tag_id: int) -> dict[str, Any]:
+        ok = repo.delete_tag(tag_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Tag 不存在。")
+        return {"deleted": True}
+
+    @application.get("/api/books")
+    def list_books(
+        q: str = Query(default=""),
+        organized: str = Query(default="all", pattern="^(all|true|false)$"),
+        reading_status: str = Query(default="all", pattern="^(all|unread|reading|finished|dropped)$"),
+        favorite: bool = Query(default=False),
+        untagged: bool = Query(default=False),
+        min_rating: int = Query(default=0, ge=0, le=5),
+        include_tags: str = Query(default=""),
+        exclude_tags: str = Query(default=""),
+        include_missing: bool = Query(default=False),
+        sort: str = Query(default="recent_read"),
+        page: int = Query(default=1, ge=1),
+        page_size: int = Query(default=48, ge=1, le=200),
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        return repo.query_books(
+            q=q,
+            organized=organized,
+            reading_status=reading_status,
+            favorite=favorite,
+            untagged=untagged,
+            min_rating=min_rating,
+            include_tag_ids=_parse_csv_ints(include_tags),
+            exclude_tag_ids=_parse_csv_ints(exclude_tags),
+            include_missing=include_missing,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+            simplified=simplified,
+            opencc_mode=mode,
+        )
+
+    @application.post("/api/books/batch")
+    def batch_update_books(req: BatchBooksUpdateRequest) -> dict[str, Any]:
+        try:
+            updated_count = repo.batch_update_books(req.book_ids, req.model_dump(exclude={"book_ids"}))
+            return {"updated_count": updated_count, "stats": repo.get_library_stats()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/books/{book_id}")
+    def get_book(
+        book_id: int,
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        book = repo.get_book(book_id, simplified=simplified, opencc_mode=mode)
+        if not book:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+        return {"book": book}
+
+    @application.patch("/api/books/{book_id}")
+    def patch_book(book_id: int, req: BookUpdateRequest) -> dict[str, Any]:
+        payload = req.model_dump(exclude_unset=True)
+        try:
+            updated = repo.update_book(book_id, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+        return {"book": updated}
+
+    @application.post("/api/books/{book_id}/tags")
+    def attach_book_tag(book_id: int, req: BookAttachTagRequest) -> dict[str, Any]:
+        try:
+            updated = repo.attach_tag_to_book(book_id, tag_id=req.tag_id, tag_name=req.name, color=req.color)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+        return {"book": updated}
+
+    @application.delete("/api/books/{book_id}/tags/{tag_id}")
+    def detach_book_tag(book_id: int, tag_id: int) -> dict[str, Any]:
+        updated = repo.detach_tag_from_book(book_id, tag_id)
+        if not updated:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+        return {"book": updated}
+
+    @application.get("/api/books/{book_id}/toc")
+    def get_book_toc(
+        book_id: int,
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        book = repo.get_book(book_id, simplified=simplified, opencc_mode=mode)
+        if not book:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+
+        try:
+            index_data = parser.get_or_build_index(book["rel_path"])
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="源文件不存在，请重新扫描书库。") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        chapter_count = int(index_data["chapter_count"])
+        if book["chapter_count"] != chapter_count:
+            repo.update_chapter_count(book_id, chapter_count)
+            book["chapter_count"] = chapter_count
+
+        chapters = [
+            {
+                "index": int(ch["index"]),
+                "title": to_simplified(ch["title"], mode) if simplified else ch["title"],
+                "raw_title": ch["title"],
+                "char_estimate": int(ch.get("char_estimate", 0)),
+            }
+            for ch in index_data["chapters"]
+        ]
+        bookmarks = repo.list_bookmarks(book_id, simplified=simplified, opencc_mode=mode)
+
+        return {
+            "book": book,
+            "chapter_count": chapter_count,
+            "encoding": index_data.get("encoding", "utf-8"),
+            "chapters": chapters,
+            "bookmarks": bookmarks,
+        }
+
+    @application.get("/api/books/{book_id}/chapters/{chapter_index}")
+    def get_book_chapter(
+        book_id: int,
+        chapter_index: int,
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        book = repo.get_book(book_id, simplified=simplified, opencc_mode=mode)
+        if not book:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+
+        try:
+            meta, paragraphs = parser.read_chapter_paragraphs(book["rel_path"], chapter_index)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="源文件不存在，请重新扫描书库。") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        title = to_simplified(meta["title"], mode) if simplified else meta["title"]
+        converted_paragraphs = [to_simplified(p, mode) for p in paragraphs] if simplified else paragraphs
+
+        return {
+            "book_id": book_id,
+            "index": meta["index"],
+            "raw_title": meta["title"],
+            "title": title,
+            "chapter_count": meta["chapter_count"],
+            "simplified": simplified,
+            "paragraphs": converted_paragraphs,
+        }
+
+    @application.put("/api/books/{book_id}/progress")
+    def put_reading_progress(book_id: int, req: ReadingProgressRequest) -> dict[str, Any]:
+        saved = repo.save_reading_progress(
+            book_id,
+            chapter_index=req.chapter_index,
+            chapter_title=req.chapter_title,
+            position_ratio=req.position_ratio,
+            paragraph_index=req.paragraph_index,
+            overall_percent=req.overall_percent,
+        )
+        if not saved:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+        return {"progress": saved}
+
+    @application.get("/api/books/{book_id}/bookmarks")
+    def get_bookmarks(
+        book_id: int,
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        return {"items": repo.list_bookmarks(book_id, simplified=simplified, opencc_mode=mode)}
+
+    @application.post("/api/books/{book_id}/bookmarks", status_code=201)
+    def add_bookmark(book_id: int, req: BookmarkCreateRequest) -> dict[str, Any]:
+        bm = repo.create_bookmark(
+            book_id,
+            chapter_index=req.chapter_index,
+            chapter_title=req.chapter_title,
+            paragraph_index=req.paragraph_index,
+            position_ratio=req.position_ratio,
+            excerpt=req.excerpt,
+            note=req.note,
+        )
+        if not bm:
+            raise HTTPException(status_code=404, detail="书目不存在。")
+        return {"bookmark": bm}
+
+    @application.patch("/api/books/{book_id}/bookmarks/{bookmark_id}")
+    def edit_bookmark(book_id: int, bookmark_id: int, req: BookmarkNoteUpdateRequest) -> dict[str, Any]:
+        bm = repo.update_bookmark_note(book_id, bookmark_id, req.note)
+        if not bm:
+            raise HTTPException(status_code=404, detail="书签不存在。")
+        return {"bookmark": bm}
+
+    @application.delete("/api/books/{book_id}/bookmarks/{bookmark_id}")
+    def remove_bookmark(book_id: int, bookmark_id: int) -> dict[str, Any]:
+        ok = repo.delete_bookmark(book_id, bookmark_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="书签不存在。")
+        return {"deleted": True}
+
+    # --- Local Zero-CDN PWA & Static Assets ---
+
+    if STATIC_DIR.exists():
+        application.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @application.get("/manifest.json", include_in_schema=False)
+    def pwa_manifest() -> FileResponse:
+        return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
+
+    @application.get("/sw.js", include_in_schema=False)
+    def service_worker() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "sw.js",
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @application.get("/", include_in_schema=False)
+    def index_page() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html; charset=utf-8")
+
+    return application
+
+
+app = create_app()
