@@ -230,6 +230,9 @@
   function applyStatsToDom(stats) {
     if (!stats) return;
     state.stats = stats;
+    if (stats.version) {
+      $("app-version-badge").textContent = `v${stats.version}`;
+    }
     $("library-summary-badge").textContent = `共 ${stats.total} 册 · 已整理 ${stats.organized}`;
     $("stat-total").textContent = stats.total;
     $("stat-organized").textContent = stats.organized;

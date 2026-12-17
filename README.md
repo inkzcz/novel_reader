@@ -66,7 +66,7 @@ novel_reader/
 ```yaml
 services:
   novel_reader:
-    image: novel_reader:0.1.0
+    image: novel_reader:0.2.0
     container_name: novel_reader
     ports:
       - "8080:8080"
@@ -92,34 +92,34 @@ docker compose up -d
 
 ### 方式二：导出单一版本号 `.tar` 镜像包部署到极空间（ZOS NAS）
 
-使用 `export_image.ps1` 构建并导出镜像时，**严格仅打单一版本号 Tag（如 `novel_reader:0.1.0`），绝不附带 `latest` Tag**，并禁用多余的 provenance/SBOM 附加索引，确保导入极空间后本地镜像列表干净唯一。
+使用 `export_image.ps1` 构建并导出镜像时，**严格仅打单一版本号 Tag（如 `novel_reader:0.2.0`），绝不附带 `latest` Tag**，并禁用多余的 provenance/SBOM 附加索引，确保导入极空间后本地镜像列表干净唯一。
 
 #### 1. 构建并导出 `.tar` 包
 
 ```powershell
-# 默认构建 linux/amd64，输出 novel_reader-v0.1.0-amd64.tar
-.\export_image.ps1 -Version 0.1.0 -Arch amd64
+# 默认构建 linux/amd64，输出 novel_reader-v0.2.0-amd64.tar
+.\export_image.ps1 -Version 0.2.0 -Arch amd64
 
-# 构建 ARM64 架构，输出 novel_reader-v0.1.0-arm64.tar
-.\export_image.ps1 -Version 0.1.0 -Arch arm64
+# 构建 ARM64 架构，输出 novel_reader-v0.2.0-arm64.tar
+.\export_image.ps1 -Version 0.2.0 -Arch arm64
 ```
 
 检查 `.tar` 包内 `RepoTags`：
 
 ```powershell
-tar -xf .\novel_reader-v0.1.0-amd64.tar -O manifest.json
+tar -xf .\novel_reader-v0.2.0-amd64.tar -O manifest.json
 ```
 
-#### 2. 极空间 NAS 导入与挂载配置
+#### 2. 极空间 NAS 导入与挂载配置（支持跨版本无损升级）
 
-1. 将 `novel_reader-v0.1.0-amd64.tar` 上传至极空间目录。
-2. 打开极空间 **Docker → 镜像 → 本地镜像 → 导入镜像**，导入后镜像列表仅显示 `novel_reader:0.1.0`。
-3. 创建容器：
+1. 将 `novel_reader-v0.2.0-amd64.tar` 上传至极空间目录。
+2. 打开极空间 **Docker → 镜像 → 本地镜像 → 导入镜像**，导入后镜像列表仅显示 `novel_reader:0.2.0`。
+3. 创建或升级容器：
    - **文件夹挂载**：
      - 本地小说/文档目录 → `/data/novels`（建议勾选 **只读 `RO`**）
-     - 应用持久化目录 → `/data/app`（保持 **读写 `RW`**，存放 `library.sqlite3` 与 `cache/`，后续升级换版挂载不变即可完整保留所有索引与数据）
+     - 应用持久化目录 → `/data/app`（保持 **读写 `RW`**，存放 `library.sqlite3` 与 `cache/`；从 `0.1.0` 升级至 `0.2.0` 时只要挂载目录不变，所有标签、「已整理/已读」标记、书签、阅读进度及章节索引会自动迁移并完整保留）
    - **端口映射**：本地端口（如 `8080`）→ 容器端口 `8080`（TCP）。
-4. 启动后浏览器访问 `http://<极空间IP>:8080`，秒开进入主书架；手机浏览器可「添加到主屏幕」作为全屏护眼阅读器使用。
+4. 启动后浏览器访问 `http://<极空间IP>:8080`，秒开进入主书架（标题栏显示当前运行版本 `v0.2.0`）；手机浏览器可「添加到主屏幕」作为全屏护眼阅读器使用。
 
 ---
 

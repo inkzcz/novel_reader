@@ -1,6 +1,6 @@
 services:
   novel_reader:
-    image: novel_reader:0.1.0
+    image: novel_reader:0.2.0
     container_name: novel_reader
     ports:
       - "8080:8080"

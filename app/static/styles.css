@@ -387,6 +387,17 @@ body {
   letter-spacing: -0.02em;
 }
 
+.version-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  font-weight: 650;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
 .summary-badge {
   font-size: 11.5px;
   padding: 2.5px 10px;

@@ -21,5 +21,6 @@ sample_novels/
 .env
 .env.*
 README.md
+CHANGELOG.md
 export_image.ps1
 docker-compose.yml
