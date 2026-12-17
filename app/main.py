@@ -154,6 +154,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @application.get("/api/library/stats")
     def library_stats() -> dict[str, Any]:
         return {
+            "version": settings.app_version,
             **repo.get_library_stats(),
             "scan_status": scanner.get_status(),
         }

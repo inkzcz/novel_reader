@@ -7,6 +7,8 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from app import __version__
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -64,7 +66,7 @@ def load_settings() -> Settings:
         opencc_mode = "tw2sp"
 
     return Settings(
-        app_version="0.1.0",
+        app_version=__version__,
         novels_dir=novels_dir,
         app_dir=app_dir,
         db_path=db_path,
