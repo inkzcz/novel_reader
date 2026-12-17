@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from app.converter import normalize_search_text, to_simplified
 from app.db import VALID_READING_STATUSES, Database, parse_tag_category, utc_now_iso
+from app.parser import SUPPORTED_EXTENSIONS
 
 
 class BookRepository:
@@ -31,6 +33,9 @@ class BookRepository:
                     SUM(CASE WHEN is_missing = 0 AND reading_status = 'finished' THEN 1 ELSE 0 END) AS finished,
                     SUM(CASE WHEN is_missing = 0 AND reading_status = 'dropped' THEN 1 ELSE 0 END) AS dropped,
                     SUM(CASE WHEN is_missing = 0 AND is_favorite = 1 THEN 1 ELSE 0 END) AS favorites,
+                    SUM(CASE WHEN is_missing = 0 AND ext = '.txt' THEN 1 ELSE 0 END) AS txt_count,
+                    SUM(CASE WHEN is_missing = 0 AND ext = '.docx' THEN 1 ELSE 0 END) AS docx_count,
+                    SUM(CASE WHEN is_missing = 0 AND ext = '.doc' THEN 1 ELSE 0 END) AS doc_count,
                     SUM(CASE WHEN is_missing = 1 THEN 1 ELSE 0 END) AS missing
                 FROM books
                 """
@@ -56,15 +61,30 @@ class BookRepository:
             "finished": int(row["finished"] or 0),
             "dropped": int(row["dropped"] or 0),
             "favorites": int(row["favorites"] or 0),
+            "txt_count": int(row["txt_count"] or 0),
+            "docx_count": int(row["docx_count"] or 0),
+            "doc_count": int(row["doc_count"] or 0),
             "missing": int(row["missing"] or 0),
             "untagged": int(untagged_row["cnt"] or 0),
             "tag_count": int(tag_row["cnt"] or 0),
         }
 
-    def purge_missing_books(self) -> int:
+    def purge_missing_books(self, cache_dir: Path | None = None) -> int:
         with self.db.session() as conn:
+            rows = conn.execute("SELECT id FROM books WHERE is_missing = 1").fetchall()
+            ids = [int(r["id"]) for r in rows]
             cur = conn.execute("DELETE FROM books WHERE is_missing = 1")
-            return cur.rowcount
+            removed = cur.rowcount
+
+        if cache_dir is not None and ids:
+            for bid in ids:
+                cached_file = cache_dir / f"book_{bid}.content.txt"
+                if cached_file.exists():
+                    try:
+                        cached_file.unlink()
+                    except OSError:
+                        pass
+        return removed
 
     def list_tags(self, q: str = "", simplified: bool = False, opencc_mode: str = "tw2sp") -> list[dict[str, Any]]:
         q_norm = normalize_search_text(q)
@@ -182,6 +202,7 @@ class BookRepository:
         q: str = "",
         organized: str = "all",
         reading_status: str = "all",
+        ext: str = "all",
         favorite: bool = False,
         untagged: bool = False,
         min_rating: int = 0,
@@ -208,6 +229,14 @@ class BookRepository:
         if reading_status in VALID_READING_STATUSES:
             conditions.append("b.reading_status = ?")
             params.append(reading_status)
+
+        norm_ext = ext.strip().lower()
+        if norm_ext and norm_ext != "all":
+            if not norm_ext.startswith("."):
+                norm_ext = f".{norm_ext}"
+            if norm_ext in SUPPORTED_EXTENSIONS:
+                conditions.append("b.ext = ?")
+                params.append(norm_ext)
 
         if favorite:
             conditions.append("b.is_favorite = 1")
@@ -245,7 +274,6 @@ class BookRepository:
             )
             params.extend([like_norm, like_norm, like_norm, like_norm, like_raw, like_raw, like_norm, like_raw])
 
-        # Multi-tag AND inclusion: book must contain EVERY tag in include_tag_ids
         clean_inc = sorted({int(tid) for tid in (include_tag_ids or []) if int(tid) > 0})
         if clean_inc:
             placeholders = ",".join("?" for _ in clean_inc)
@@ -262,7 +290,6 @@ class BookRepository:
             params.extend(clean_inc)
             params.append(len(clean_inc))
 
-        # Multi-tag NOT exclusion: book must NOT contain ANY tag in exclude_tag_ids
         clean_exc = sorted({int(tid) for tid in (exclude_tag_ids or []) if int(tid) > 0})
         if clean_exc:
             placeholders = ",".join("?" for _ in clean_exc)
@@ -669,7 +696,6 @@ class BookRepository:
                 (book_id, safe_chap, chapter_title.strip()[:120], safe_ratio, safe_para, safe_percent, now),
             )
 
-            # Automatically transition 'unread' -> 'reading' when reading begins
             if book["reading_status"] == "unread":
                 conn.execute(
                     "UPDATE books SET reading_status = 'reading', last_read_at = ?, updated_at = ? WHERE id = ?",

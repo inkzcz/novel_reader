@@ -1,4 +1,4 @@
-const CACHE_NAME = "novel-reader-v0.1.0";
+const CACHE_NAME = "novel-reader-v0.1.0-ui2";
 const STATIC_SHELL = [
   "/",
   "/manifest.json",
@@ -40,7 +40,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Static shell: cache-first for instant LAN launch, update in background
   if (
     url.pathname === "/" ||
     url.pathname === "/manifest.json" ||
@@ -63,7 +62,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Chapter & TOC APIs: network-first with offline cache fallback
   if (url.pathname.includes("/chapters/") || url.pathname.endsWith("/toc")) {
     event.respondWith(
       fetch(req)

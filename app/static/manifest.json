@@ -1,13 +1,13 @@
 {
   "name": "novel_reader 轻阅书库",
   "short_name": "轻阅书库",
-  "description": "轻量级本地文档/小说库管理与移动端护眼阅读器",
+  "description": "轻量级本地小说/文档库管理与移动端护眼阅读器",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#F5EEDB",
-  "theme_color": "#F5EEDB",
+  "background_color": "#F6F1E3",
+  "theme_color": "#F6F1E3",
   "icons": [
     {
       "src": "/static/icon-192.png",

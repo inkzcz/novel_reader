@@ -1,11 +1,9 @@
-"""Streaming on-demand chapter parser and incremental cache for .txt, .docx, and .doc files."""
+"""Streaming on-demand chapter parser with SQLite-persisted chapter indices and incremental cache."""
 
 from __future__ import annotations
 
 import codecs
-import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -15,8 +13,10 @@ from typing import Any
 
 from docx import Document
 
+from app.db import Database, utc_now_iso
 
-PARSER_VERSION = 1
+
+PARSER_VERSION = 2
 SUPPORTED_EXTENSIONS = {".txt", ".docx", ".doc"}
 
 # Cap single reading chunk around ~42KB (~14,000 CJK chars) so mobile pages stay ultra-lightweight
@@ -40,7 +40,7 @@ _CHAPTER_PATTERNS = [
     re.compile(r"^\s*[【\[（(]?\s*[0-9]{1,4}\s*[】\]）)、.]\s*[^。！？；，,”\"'’]{1,36}\s*$"),
 ]
 
-# High-confidence community / forum edit and moderation metadata lines (kept strictly neutral)
+# High-confidence community / forum edit and moderation metadata lines (strictly neutral)
 _FORUM_NOTICE_LINE_PATTERNS = [
     re.compile(
         r"^\s*[\[【（(]?\s*(?:本帖|此帖|该帖|帖子|本文)?最后由\s*.{1,40}?\s*于\s*"
@@ -114,12 +114,10 @@ def detect_txt_encoding(file_path: Path) -> str:
         if not _is_valid_utf8_chunk(head, is_eof=(len(head) == file_size)):
             return "gb18030"
 
-        # Sample a middle chunk on larger files in case the header was pure ASCII
         if file_size > 131072:
             mid_offset = file_size // 2
             f.seek(mid_offset)
             mid_raw = f.read(min(65536, file_size - mid_offset))
-            # Skip leading continuation bytes (10xxxxxx) at arbitrary mid-file seek offset
             idx = 0
             while idx < len(mid_raw) and idx < 4 and (mid_raw[idx] & 0xC0) == 0x80:
                 idx += 1
@@ -136,11 +134,6 @@ def _is_valid_utf8_chunk(chunk: bytes, is_eof: bool) -> bool:
         return True
     except UnicodeDecodeError:
         return False
-
-
-def _cache_prefix(cache_dir: Path, rel_path: str) -> Path:
-    digest = hashlib.sha1(rel_path.encode("utf-8")).hexdigest()[:20]
-    return cache_dir / digest
 
 
 def _stream_index_utf8_or_gb_file(
@@ -160,7 +153,6 @@ def _stream_index_utf8_or_gb_file(
 
     offset = 0
     with target_path.open("rb") as f:
-        # Skip UTF-8 BOM bytes at start so chapter 0 starts cleanly after BOM
         if encoding == "utf-8-sig":
             bom = f.read(3)
             if bom == codecs.BOM_UTF8:
@@ -208,7 +200,6 @@ def _stream_index_utf8_or_gb_file(
             current_chars += len(cleaned)
             span_bytes = line_end - current_start
 
-            # Split oversized chapters / unchaptered large texts cleanly at newline boundaries
             if span_bytes >= MAX_CHAPTER_BYTES or (not found_explicit_heading and span_bytes >= SOFT_SPLIT_BYTES):
                 if not found_explicit_heading:
                     seg_title = f"第 {len(chapters) + 1} 节"
@@ -300,7 +291,6 @@ def _extract_docx_to_cache(src_path: Path, dest_txt_path: Path) -> None:
 def _strip_simple_rtf(raw_bytes: bytes) -> str:
     """Fallback lightweight RTF stripper when a .doc file is actually RTF."""
     text = raw_bytes.decode("latin1", errors="ignore")
-    # Convert \par and \line to newlines, decode \'xx hex bytes where possible, strip control words
     out_bytes = bytearray()
     i = 0
     n = len(text)
@@ -344,12 +334,10 @@ def _extract_doc_to_cache(src_path: Path, dest_txt_path: Path) -> None:
     with src_path.open("rb") as f:
         magic = f.read(8)
 
-    # Handle .docx renamed as .doc
     if magic.startswith(b"PK\x03\x04"):
         _extract_docx_to_cache(src_path, dest_txt_path)
         return
 
-    # Try lightweight CLI tools first for genuine OLE2 .doc or RTF
     extracted_text: str | None = None
 
     if magic.startswith(b"\xd0\xcf\x11\xe0"):
@@ -394,7 +382,6 @@ def _extract_doc_to_cache(src_path: Path, dest_txt_path: Path) -> None:
         if not extracted_text:
             extracted_text = _strip_simple_rtf(src_path.read_bytes())
     else:
-        # Plain text disguised with .doc extension
         enc = detect_txt_encoding(src_path)
         extracted_text = src_path.read_text(encoding=enc, errors="replace")
 
@@ -406,9 +393,10 @@ def _extract_doc_to_cache(src_path: Path, dest_txt_path: Path) -> None:
 
 
 class BookParserService:
-    """Manages incremental chapter index caches and low-memory chapter slice reading."""
+    """Manages SQLite-persisted chapter indices, extracted text caches, and low-memory slice reading."""
 
-    def __init__(self, novels_dir: Path, cache_dir: Path, filter_forum_lines: bool = True) -> None:
+    def __init__(self, db: Database, novels_dir: Path, cache_dir: Path, filter_forum_lines: bool = True) -> None:
+        self.db = db
         self.novels_dir = novels_dir
         self.cache_dir = cache_dir
         self.filter_forum_lines = filter_forum_lines
@@ -421,29 +409,75 @@ class BookParserService:
             raise ValueError("Invalid relative book path outside library root.")
         return full_path
 
-    def get_or_build_index(self, rel_path: str) -> dict[str, Any]:
-        """Return cached chapter index validated against file size + mtime_ns, building on demand."""
+    def cached_content_path(self, book_id: int) -> Path:
+        return self.cache_dir / f"book_{book_id}.content.txt"
+
+    def invalidate_book_cache(self, book_id: int) -> None:
+        cached_txt = self.cached_content_path(book_id)
+        if cached_txt.exists():
+            try:
+                cached_txt.unlink()
+            except OSError:
+                pass
+        with self.db.session() as conn:
+            conn.execute("DELETE FROM chapter_indices WHERE book_id = ?", (book_id,))
+
+    def clear_all_extracted_caches(self) -> int:
+        cleared = 0
+        if self.cache_dir.exists():
+            for p in self.cache_dir.glob("book_*.content.txt"):
+                try:
+                    p.unlink()
+                    cleared += 1
+                except OSError:
+                    pass
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM chapter_indices")
+            cleared = max(cleared, cur.rowcount)
+        return cleared
+
+    def get_or_build_index(self, book_id: int, rel_path: str) -> dict[str, Any]:
+        """Return SQLite-persisted chapter index validated against file size + mtime_ns, building on demand."""
         file_path = self.resolve_book_path(rel_path)
         if not file_path.exists():
             raise FileNotFoundError(f"Book file not found: {rel_path}")
 
         st = file_path.stat()
-        prefix = _cache_prefix(self.cache_dir, rel_path)
-        index_path = prefix.with_suffix(".index.json")
-        cached_txt_path = prefix.with_suffix(".content.txt")
+        cached_txt_path = self.cached_content_path(book_id)
 
-        if index_path.exists():
-            try:
-                cached = json.loads(index_path.read_text(encoding="utf-8"))
-                if (
-                    cached.get("parser_version") == PARSER_VERSION
-                    and cached.get("source_size") == st.st_size
-                    and cached.get("source_mtime_ns") == st.st_mtime_ns
-                    and (cached.get("source_kind") == "raw_txt" or cached_txt_path.exists())
-                ):
-                    return cached
-            except (OSError, json.JSONDecodeError):
-                pass
+        with self.db.session() as conn:
+            row = conn.execute(
+                """
+                SELECT parser_version, source_size, source_mtime_ns, source_kind,
+                       encoding, chapter_count, chapters_json
+                FROM chapter_indices
+                WHERE book_id = ?
+                """,
+                (book_id,),
+            ).fetchone()
+
+        if row is not None:
+            if (
+                int(row["parser_version"]) == PARSER_VERSION
+                and int(row["source_size"]) == st.st_size
+                and int(row["source_mtime_ns"]) == st.st_mtime_ns
+                and (row["source_kind"] == "raw_txt" or cached_txt_path.exists())
+            ):
+                try:
+                    chapters = json.loads(row["chapters_json"])
+                    return {
+                        "parser_version": PARSER_VERSION,
+                        "book_id": book_id,
+                        "rel_path": rel_path,
+                        "source_size": st.st_size,
+                        "source_mtime_ns": st.st_mtime_ns,
+                        "source_kind": row["source_kind"],
+                        "encoding": row["encoding"],
+                        "chapter_count": int(row["chapter_count"]),
+                        "chapters": chapters,
+                    }
+                except json.JSONDecodeError:
+                    pass
 
         ext = file_path.suffix.lower()
         if ext == ".txt":
@@ -486,24 +520,64 @@ class BookParserService:
         else:
             raise ValueError(f"Unsupported file format: {ext}")
 
-        index_data = {
+        chapter_count = len(chapters)
+        now = utc_now_iso()
+        chapters_json = json.dumps(chapters, ensure_ascii=False)
+
+        with self.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO chapter_indices (
+                    book_id, parser_version, source_size, source_mtime_ns,
+                    source_kind, encoding, chapter_count, chapters_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(book_id) DO UPDATE SET
+                    parser_version = excluded.parser_version,
+                    source_size = excluded.source_size,
+                    source_mtime_ns = excluded.source_mtime_ns,
+                    source_kind = excluded.source_kind,
+                    encoding = excluded.encoding,
+                    chapter_count = excluded.chapter_count,
+                    chapters_json = excluded.chapters_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    book_id,
+                    PARSER_VERSION,
+                    st.st_size,
+                    st.st_mtime_ns,
+                    source_kind,
+                    read_encoding,
+                    chapter_count,
+                    chapters_json,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE books SET chapter_count = ? WHERE id = ? AND chapter_count != ?",
+                (chapter_count, book_id, chapter_count),
+            )
+
+        return {
             "parser_version": PARSER_VERSION,
+            "book_id": book_id,
             "rel_path": rel_path,
             "source_size": st.st_size,
             "source_mtime_ns": st.st_mtime_ns,
             "source_kind": source_kind,
             "encoding": read_encoding,
-            "chapter_count": len(chapters),
+            "chapter_count": chapter_count,
             "chapters": chapters,
         }
-        tmp_index = prefix.with_suffix(f".index.{os.getpid()}.tmp")
-        tmp_index.write_text(json.dumps(index_data, ensure_ascii=False), encoding="utf-8")
-        tmp_index.replace(index_path)
-        return index_data
 
-    def read_chapter_paragraphs(self, rel_path: str, chapter_index: int) -> tuple[dict[str, Any], list[str]]:
+    def read_chapter_paragraphs(
+        self,
+        book_id: int,
+        rel_path: str,
+        chapter_index: int,
+    ) -> tuple[dict[str, Any], list[str]]:
         """Read only the requested chapter byte range without loading the whole book into RAM."""
-        index_data = self.get_or_build_index(rel_path)
+        index_data = self.get_or_build_index(book_id, rel_path)
         chapters = index_data["chapters"]
         if not chapters:
             return {"index": 0, "title": "正文", "chapter_count": 0}, []
@@ -514,7 +588,7 @@ class BookParserService:
         end = int(chapter["end"])
 
         if index_data["source_kind"] == "cached_utf8":
-            target_file = _cache_prefix(self.cache_dir, rel_path).with_suffix(".content.txt")
+            target_file = self.cached_content_path(book_id)
         else:
             target_file = self.resolve_book_path(rel_path)
 
@@ -532,7 +606,6 @@ class BookParserService:
             cleaned = clean_forum_line(raw_line, enable_filter=self.filter_forum_lines)
             if not cleaned:
                 continue
-            # Avoid duplicating the chapter heading as paragraph 0 when UI already renders the chapter header
             if first_non_empty:
                 first_non_empty = False
                 if cleaned == chapter_title_stripped or is_chapter_heading(cleaned):

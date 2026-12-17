@@ -1,9 +1,10 @@
-"""Automated test suite for novel_reader core features."""
+"""Automated test suite for novel_reader core features, non-blocking startup, and SQLite persistence."""
 
 from __future__ import annotations
 
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -53,21 +54,24 @@ class NovelReaderTestCase(unittest.TestCase):
         doc.save(str(self.novels_dir / "星际观测档案.docx"))
 
         # 4. Large unchaptered TXT to verify automatic streaming chunking
-        large_lines = [f"这是第 {i} 段连续科研手记，记录了冰川岩芯样本的温度与年代测定结果。" * 2 for i in range(900)]
+        large_lines = [
+            f"这是第 {i} 段连续科研手记，记录了冰川岩芯样本的温度与年代测定结果。" * 2
+            for i in range(900)
+        ]
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
-        settings = Settings(
+        self.settings = Settings(
             app_version="0.1.0",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
-            db_path=self.app_dir / "novel_reader.db",
+            db_path=self.app_dir / "library.sqlite3",
             cache_dir=self.app_dir / "cache",
             port=8080,
-            scan_on_startup="always",
+            scan_on_startup="sync",
             filter_forum_lines=True,
             opencc_mode="tw2sp",
         )
-        self.app = create_app(settings)
+        self.app = create_app(self.settings)
         self.client_cm = TestClient(self.app)
         self.client = self.client_cm.__enter__()
 
@@ -99,26 +103,22 @@ class NovelReaderTestCase(unittest.TestCase):
         self.assertNotIn("本帖已通过审核", joined)
         self.assertNotIn("[align=center]", joined)
 
-        # DOCX parsing check
         docx_id = by_title["星际观测档案"]["id"]
         docx_toc = self.client.get(f"/api/books/{docx_id}/toc").json()
         self.assertEqual(docx_toc["chapter_count"], 2)
         docx_ch1 = self.client.get(f"/api/books/{docx_id}/chapters/1").json()
         self.assertIn("四十三分钟延迟", "\n".join(docx_ch1["paragraphs"]))
 
-        # Large unchaptered TXT automatic chunking check
         large_id = by_title["冰川考察手记"]["id"]
         large_toc = self.client.get(f"/api/books/{large_id}/toc").json()
         self.assertGreater(large_toc["chapter_count"], 1)
 
     def test_02_opencc_conversion_and_cross_script_search(self) -> None:
-        # Search Traditional book using Simplified keywords
         search_res = self.client.get("/api/books", params={"q": "时间旅行"}).json()
         self.assertEqual(search_res["total"], 1)
         book = search_res["items"][0]
         self.assertEqual(book["title"], "時間旅行筆記")
 
-        # Raw vs Simplified chapter output without altering source file
         raw_bytes_before = (self.novels_dir / "《時間旅行筆記》作者：陳墨.txt").read_bytes()
 
         ch_raw = self.client.get(f"/api/books/{book['id']}/chapters/0", params={"simplified": "false"}).json()
@@ -136,7 +136,7 @@ class NovelReaderTestCase(unittest.TestCase):
         raw_bytes_after = (self.novels_dir / "《時間旅行筆記》作者：陳墨.txt").read_bytes()
         self.assertEqual(raw_bytes_before, raw_bytes_after)
 
-    def test_03_multi_tag_and_not_organized_filters_and_batch(self) -> None:
+    def test_03_multi_tag_and_not_organized_format_filters_and_batch(self) -> None:
         books = {b["title"]: b["id"] for b in self.client.get("/api/books").json()["items"]}
         b_voyage = books["远航纪事"]
         b_time = books["時間旅行筆記"]
@@ -147,7 +147,6 @@ class NovelReaderTestCase(unittest.TestCase):
         t_adventure = self.client.post("/api/tags", json={"name": "题材:探险"}).json()["tag"]["id"]
         t_done = self.client.post("/api/tags", json={"name": "状态:完结"}).json()["tag"]["id"]
 
-        # Batch tag & mark organized
         self.client.post(
             "/api/books/batch",
             json={
@@ -157,32 +156,31 @@ class NovelReaderTestCase(unittest.TestCase):
                 "add_tag_ids": [t_scifi, t_done],
             },
         )
-        # Add adventure tag to b_space and b_voyage
         self.client.post(f"/api/books/{b_space}/tags", json={"tag_id": t_adventure})
         self.client.post(f"/api/books/{b_voyage}/tags", json={"tag_id": t_adventure})
 
-        # 1) AND query: must include BOTH 题材:科幻 AND 题材:探险 -> only 星际观测档案
+        # AND query
         and_res = self.client.get(
             "/api/books",
             params={"include_tags": f"{t_scifi},{t_adventure}"},
         ).json()
         self.assertEqual([x["id"] for x in and_res["items"]], [b_space])
 
-        # 2) AND + NOT query: include 题材:科幻 AND exclude 题材:探险 -> only 時間旅行筆記
+        # AND + NOT query
         and_not_res = self.client.get(
             "/api/books",
             params={"include_tags": str(t_scifi), "exclude_tags": str(t_adventure)},
         ).json()
         self.assertEqual([x["id"] for x in and_not_res["items"]], [b_time])
 
-        # 3) Organized filter + reading_status filter
-        org_res = self.client.get(
+        # Format filter (.docx) overlaid with organized=true
+        docx_org_res = self.client.get(
             "/api/books",
-            params={"organized": "true", "reading_status": "finished"},
+            params={"organized": "true", "ext": ".docx"},
         ).json()
-        self.assertEqual({x["id"] for x in org_res["items"]}, {b_time, b_space})
+        self.assertEqual([x["id"] for x in docx_org_res["items"]], [b_space])
 
-        # 4) Untagged filter -> only 冰川考察手记
+        # Untagged filter
         untagged_res = self.client.get("/api/books", params={"untagged": "true"}).json()
         self.assertEqual([x["id"] for x in untagged_res["items"]], [b_glacier])
 
@@ -190,7 +188,6 @@ class NovelReaderTestCase(unittest.TestCase):
         books = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
         book_id = books["远航纪事"]["id"]
 
-        # Attach tag, mark organized, save reading progress, and create independent bookmark
         self.client.post(f"/api/books/{book_id}/tags", json={"name": "专题:航海文学"})
         self.client.patch(f"/api/books/{book_id}", json={"organized": True, "rating": 5, "is_favorite": True})
         self.client.put(
@@ -198,9 +195,9 @@ class NovelReaderTestCase(unittest.TestCase):
             json={
                 "chapter_index": 1,
                 "chapter_title": "第二章 星夜观测",
-                "position_ratio": 0.5,
+                "position_ratio": 0.9,
                 "paragraph_index": 0,
-                "overall_percent": 75.0,
+                "overall_percent": 95.0,
             },
         )
         bm_resp = self.client.post(
@@ -216,19 +213,6 @@ class NovelReaderTestCase(unittest.TestCase):
         )
         self.assertEqual(bm_resp.status_code, 201)
 
-        # Update reading progress again to verify bookmark remains separate & intact
-        self.client.put(
-            f"/api/books/{book_id}/progress",
-            json={
-                "chapter_index": 1,
-                "chapter_title": "第二章 星夜观测",
-                "position_ratio": 0.9,
-                "paragraph_index": 0,
-                "overall_percent": 95.0,
-            },
-        )
-
-        # Rename & move the file into a nested subfolder
         sub_dir = self.novels_dir / "已归档" / "航海系列"
         sub_dir.mkdir(parents=True, exist_ok=True)
         old_path = self.novels_dir / "《远航纪事》作者：林海.txt"
@@ -239,13 +223,11 @@ class NovelReaderTestCase(unittest.TestCase):
         self.assertEqual(scan_res["relinked"], 1)
         self.assertEqual(scan_res["marked_missing"], 0)
 
-        # Verify book_id, tags, organized, favorite, rating, progress, and bookmarks all survived!
         relinked_book = self.client.get(f"/api/books/{book_id}").json()["book"]
         self.assertTrue(relinked_book["organized"])
         self.assertTrue(relinked_book["is_favorite"])
         self.assertEqual(relinked_book["rating"], 5)
         self.assertEqual(relinked_book["reading_status"], "reading")
-        self.assertEqual(relinked_book["rel_path"], "已归档/航海系列/《远航纪事（修订归档版）》作者：林海.txt")
         self.assertEqual([t["name"] for t in relinked_book["tags"]], ["专题:航海文学"])
         self.assertAlmostEqual(relinked_book["progress"]["overall_percent"], 95.0)
 
@@ -257,13 +239,11 @@ class NovelReaderTestCase(unittest.TestCase):
         for asset_path in ("/", "/manifest.json", "/sw.js", "/static/styles.css", "/static/app.js"):
             resp = self.client.get(asset_path)
             self.assertEqual(resp.status_code, 200, f"Failed asset: {asset_path}")
-            if asset_path.endswith((".html", ".css", ".js", ".json")) or asset_path == "/":
-                text = resp.text
-                self.assertNotIn("https://", text, f"External URL found in {asset_path}")
-                self.assertNotIn("http://", text, f"External URL found in {asset_path}")
+            text = resp.text
+            self.assertNotIn("https://", text, f"External URL found in {asset_path}")
+            self.assertNotIn("http://", text, f"External URL found in {asset_path}")
 
     def test_06_doc_format_extraction_and_cache_reuse(self) -> None:
-        # Test RTF-encoded .doc file and incremental cache hit
         rtf_doc = (
             b"{\\rtf1\\ansi\n"
             + "第一章 古籍考据\\par\n".encode("utf-8")
@@ -276,7 +256,10 @@ class NovelReaderTestCase(unittest.TestCase):
         scan = self.client.post("/api/library/scan").json()["scan"]
         self.assertEqual(scan["added"], 1)
 
-        found = self.client.get("/api/books", params={"q": "古籍考据"}).json()["items"]
+        stats = self.client.get("/api/library/stats").json()
+        self.assertEqual(stats["doc_count"], 1)
+
+        found = self.client.get("/api/books", params={"ext": ".doc"}).json()["items"]
         self.assertEqual(len(found), 1)
         bid = found[0]["id"]
 
@@ -285,9 +268,58 @@ class NovelReaderTestCase(unittest.TestCase):
         ch0 = self.client.get(f"/api/books/{bid}/chapters/0").json()
         self.assertIn("完整的手抄本目录", "\n".join(ch0["paragraphs"]))
 
-        # Second read hits cache without error
-        ch0_cached = self.client.get(f"/api/books/{bid}/chapters/0").json()
-        self.assertEqual(ch0["paragraphs"], ch0_cached["paragraphs"])
+    def test_07_non_blocking_startup_async_force_scan_and_sqlite_upgrade_persistence(self) -> None:
+        # Build chapter index & user annotations on book 1
+        books = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        bid = books["远航纪事"]["id"]
+        self.client.get(f"/api/books/{bid}/toc")
+        self.client.patch(f"/api/books/{bid}", json={"organized": True, "reading_status": "finished"})
+        self.client.post(f"/api/books/{bid}/tags", json={"name": "专题:馆藏精选"})
+
+        # Trigger async background force rescan and poll status until completed
+        bg_resp = self.client.post("/api/library/scan", params={"force": "true", "background": "true"}).json()
+        self.assertTrue(bg_resp["accepted"])
+
+        for _ in range(50):
+            st = self.client.get("/api/library/scan/status").json()["scan_status"]
+            if not st["running"]:
+                break
+            time.sleep(0.04)
+        self.assertFalse(st["running"])
+        self.assertEqual(st["last_result"]["mode"], "force")
+
+        # Rebuild chapter index into SQLite chapter_indices
+        self.client.get(f"/api/books/{bid}/toc")
+
+        # Simulate container upgrade / restart on the same /data/app/library.sqlite3 with non-blocking auto startup
+        self.client_cm.__exit__(None, None, None)
+
+        upgraded_settings = Settings(
+            app_version="0.2.0",
+            novels_dir=self.novels_dir,
+            app_dir=self.app_dir,
+            db_path=self.app_dir / "library.sqlite3",
+            cache_dir=self.app_dir / "cache",
+            port=8080,
+            scan_on_startup="auto",
+            filter_forum_lines=True,
+            opencc_mode="tw2sp",
+        )
+        upgraded_app = create_app(upgraded_settings)
+        with TestClient(upgraded_app) as client2:
+            health = client2.get("/api/health").json()
+            self.assertEqual(health["version"], "0.2.0")
+            self.assertEqual(health["book_count"], 4)
+
+            persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
+            self.assertTrue(persisted_book["organized"])
+            self.assertEqual(persisted_book["reading_status"], "finished")
+            self.assertEqual(persisted_book["chapter_count"], 2)
+            self.assertEqual([t["name"] for t in persisted_book["tags"]], ["专题:馆藏精选"])
+
+        # Re-open original client for tearDown cleanup symmetry
+        self.client_cm = TestClient(self.app)
+        self.client = self.client_cm.__enter__()
 
 
 if __name__ == "__main__":

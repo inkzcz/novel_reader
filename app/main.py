@@ -1,4 +1,4 @@
-"""FastAPI application entry point for novel_reader."""
+"""FastAPI application entry point for novel_reader with non-blocking startup."""
 
 from __future__ import annotations
 
@@ -104,25 +104,30 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     db = Database(settings.db_path)
     repo = BookRepository(db)
-    scanner = LibraryScanner(db, settings.novels_dir)
     parser = BookParserService(
+        db=db,
         novels_dir=settings.novels_dir,
         cache_dir=settings.cache_dir,
         filter_forum_lines=settings.filter_forum_lines,
     )
+    scanner = LibraryScanner(db=db, novels_dir=settings.novels_dir, parser=parser)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # Fast schema initialization (<5ms) so Web server listens immediately without blocking
         db.init_schema()
         if settings.scan_on_startup == "always":
-            scanner.scan()
+            scanner.start_async_scan(force=False)
         elif settings.scan_on_startup == "auto" and repo.count_books() == 0:
-            scanner.scan()
+            scanner.start_async_scan(force=False)
+        elif settings.scan_on_startup == "sync":
+            # Optional synchronous mode reserved for deterministic test fixtures
+            scanner.scan(force=False)
         yield
 
     application = FastAPI(
         title="novel_reader",
-        description="轻量级本地文档/小说库管理与移动端护眼阅读器",
+        description="轻量级本地小说/文档库管理与移动端护眼阅读器",
         version=settings.app_version,
         lifespan=lifespan,
         docs_url="/api/docs",
@@ -143,21 +148,46 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             "status": "ok",
             "version": settings.app_version,
             "book_count": repo.count_books(),
+            "scan_running": scanner.get_status()["running"],
         }
 
     @application.get("/api/library/stats")
     def library_stats() -> dict[str, Any]:
-        return repo.get_library_stats()
+        return {
+            **repo.get_library_stats(),
+            "scan_status": scanner.get_status(),
+        }
+
+    @application.get("/api/library/scan/status")
+    def scan_status() -> dict[str, Any]:
+        return {
+            "scan_status": scanner.get_status(),
+            "stats": repo.get_library_stats(),
+        }
 
     @application.post("/api/library/scan")
-    def scan_library() -> dict[str, Any]:
-        scan_result = scanner.scan()
-        stats = repo.get_library_stats()
-        return {"scan": scan_result, "stats": stats}
+    def scan_library(
+        force: bool = Query(default=False),
+        background: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        if background:
+            status_snapshot = scanner.start_async_scan(force=force)
+            return {
+                "accepted": True,
+                "scan_status": status_snapshot,
+                "stats": repo.get_library_stats(),
+            }
+        scan_result = scanner.scan(force=force)
+        return {
+            "accepted": False,
+            "scan": scan_result,
+            "scan_status": scanner.get_status(),
+            "stats": repo.get_library_stats(),
+        }
 
     @application.delete("/api/library/missing")
     def purge_missing() -> dict[str, Any]:
-        removed = repo.purge_missing_books()
+        removed = repo.purge_missing_books(cache_dir=settings.cache_dir)
         return {"removed": removed, "stats": repo.get_library_stats()}
 
     @application.get("/api/tags")
@@ -199,6 +229,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         q: str = Query(default=""),
         organized: str = Query(default="all", pattern="^(all|true|false)$"),
         reading_status: str = Query(default="all", pattern="^(all|unread|reading|finished|dropped)$"),
+        ext: str = Query(default="all"),
         favorite: bool = Query(default=False),
         untagged: bool = Query(default=False),
         min_rating: int = Query(default=0, ge=0, le=5),
@@ -215,6 +246,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             q=q,
             organized=organized,
             reading_status=reading_status,
+            ext=ext,
             favorite=favorite,
             untagged=untagged,
             min_rating=min_rating,
@@ -286,16 +318,14 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="书目不存在。")
 
         try:
-            index_data = parser.get_or_build_index(book["rel_path"])
+            index_data = parser.get_or_build_index(book_id, book["rel_path"])
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="源文件不存在，请重新扫描书库。") from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         chapter_count = int(index_data["chapter_count"])
-        if book["chapter_count"] != chapter_count:
-            repo.update_chapter_count(book_id, chapter_count)
-            book["chapter_count"] = chapter_count
+        book["chapter_count"] = chapter_count
 
         chapters = [
             {
@@ -328,7 +358,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="书目不存在。")
 
         try:
-            meta, paragraphs = parser.read_chapter_paragraphs(book["rel_path"], chapter_index)
+            meta, paragraphs = parser.read_chapter_paragraphs(book_id, book["rel_path"], chapter_index)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="源文件不存在，请重新扫描书库。") from exc
         except RuntimeError as exc:

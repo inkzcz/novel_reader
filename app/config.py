@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,16 +21,34 @@ class Settings:
     opencc_mode: str
 
 
+def _resolve_default_db_path(app_dir: Path) -> Path:
+    """Use library.sqlite3 as standard persistent DB filename, seamlessly migrating legacy novel_reader.db if present."""
+    preferred = app_dir / "library.sqlite3"
+    legacy = app_dir / "novel_reader.db"
+    if not preferred.exists() and legacy.exists():
+        app_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(legacy), str(preferred))
+            for suffix in ("-wal", "-shm"):
+                leg_side = Path(str(legacy) + suffix)
+                if leg_side.exists():
+                    shutil.move(str(leg_side), str(preferred) + suffix)
+        except OSError:
+            return legacy
+    return preferred
+
+
 def load_settings() -> Settings:
     base_dir = Path(__file__).resolve().parent.parent
 
-    # Default to /data/novels and /data/app inside Docker, or ./data/* when running locally on Windows/macOS
     default_novels = "/data/novels" if os.name != "nt" and Path("/data").exists() else str(base_dir / "data" / "novels")
     default_app = "/data/app" if os.name != "nt" and Path("/data").exists() else str(base_dir / "data" / "app")
 
     novels_dir = Path(os.getenv("NOVEL_READER_NOVELS_DIR", default_novels)).resolve()
     app_dir = Path(os.getenv("NOVEL_READER_APP_DIR", default_app)).resolve()
-    db_path = Path(os.getenv("NOVEL_READER_DB_PATH", str(app_dir / "novel_reader.db"))).resolve()
+
+    explicit_db = os.getenv("NOVEL_READER_DB_PATH", "").strip()
+    db_path = Path(explicit_db).resolve() if explicit_db else _resolve_default_db_path(app_dir).resolve()
     cache_dir = Path(os.getenv("NOVEL_READER_CACHE_DIR", str(app_dir / "cache"))).resolve()
 
     port = int(os.getenv("NOVEL_READER_PORT", "8080"))
@@ -40,7 +59,6 @@ def load_settings() -> Settings:
         "yes",
         "on",
     }
-    # tw2sp converts Traditional Chinese to Simplified Chinese with common regional vocabulary mappings
     opencc_mode = os.getenv("NOVEL_READER_OPENCC_MODE", "tw2sp").strip().lower()
     if opencc_mode not in {"tw2sp", "t2s", "hk2s"}:
         opencc_mode = "tw2sp"

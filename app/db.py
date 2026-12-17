@@ -1,4 +1,4 @@
-"""SQLite (WAL mode) database management and data access helpers."""
+"""SQLite (WAL mode) persistent database and index schema for novel_reader."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
+SCHEMA_VERSION = 2
 VALID_READING_STATUSES = {"unread", "reading", "finished", "dropped"}
 
 
@@ -38,14 +39,14 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA busy_timeout=8000;")
         conn.execute("PRAGMA temp_store=MEMORY;")
-        conn.execute("PRAGMA cache_size=-4000;")  # Cap SQLite page cache around 4MB
+        conn.execute("PRAGMA cache_size=-4000;")  # Cap SQLite page cache around ~4MB
         return conn
 
     @contextmanager
@@ -61,6 +62,7 @@ class Database:
             conn.close()
 
     def init_schema(self) -> None:
+        """Create or upgrade schema non-destructively so container upgrades retain 100% of user data."""
         with self.session() as conn:
             conn.executescript(
                 """
@@ -91,11 +93,14 @@ class Database:
                     last_read_at TEXT
                 );
 
+                -- Core query indices: fingerprint, organize_status (organized), read_status (reading_status), format, path
                 CREATE INDEX IF NOT EXISTS idx_books_content_hash ON books(content_hash);
                 CREATE INDEX IF NOT EXISTS idx_books_organized ON books(organized);
                 CREATE INDEX IF NOT EXISTS idx_books_reading_status ON books(reading_status);
+                CREATE INDEX IF NOT EXISTS idx_books_ext ON books(ext);
                 CREATE INDEX IF NOT EXISTS idx_books_is_missing ON books(is_missing);
                 CREATE INDEX IF NOT EXISTS idx_books_last_read_at ON books(last_read_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_books_filter_combo ON books(is_missing, organized, reading_status, ext);
 
                 CREATE TABLE IF NOT EXISTS tags (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,8 +148,22 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_bookmarks_book_created ON bookmarks(book_id, created_at DESC);
+
+                -- Persistent SQLite chapter & file byte-offset index (survives container upgrades without re-parsing)
+                CREATE TABLE IF NOT EXISTS chapter_indices (
+                    book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+                    parser_version INTEGER NOT NULL,
+                    source_size INTEGER NOT NULL,
+                    source_mtime_ns INTEGER NOT NULL,
+                    source_kind TEXT NOT NULL,
+                    encoding TEXT NOT NULL,
+                    chapter_count INTEGER NOT NULL,
+                    chapters_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
