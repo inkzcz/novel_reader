@@ -1,4 +1,4 @@
-"""Offline Traditional-to-Simplified Chinese conversion and search normalization."""
+"""Offline Traditional-to-Simplified Chinese conversion and case-folded search/tag normalization."""
 
 from __future__ import annotations
 
@@ -31,8 +31,8 @@ def to_simplified(text: str, mode: str = "tw2sp") -> str:
 
 
 def normalize_search_text(text: str) -> str:
-    """Normalize text into simplified lowercase form for Simplified/Traditional compatible matching."""
+    """Normalize text into simplified case-folded form for case-insensitive & Simp/Trad matching."""
     if not text:
         return ""
-    simplified = to_simplified(text, mode="tw2sp").lower()
+    simplified = to_simplified(text, mode="tw2sp").casefold()
     return _WHITESPACE_RE.sub(" ", simplified).strip()

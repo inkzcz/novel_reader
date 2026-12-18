@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#F6F1E3" id="meta-theme-color" />
+  <meta name="theme-color" content="#FFFFFF" id="meta-theme-color" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="轻阅书库" />
@@ -14,14 +14,14 @@
   <link rel="apple-touch-icon" href="/static/icon-192.png" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body data-theme="parchment">
-  <!-- Night Brightness Dimmer Mask -->
-  <div id="brightness-mask" aria-hidden="true"></div>
+<body>
+  <!-- Reader Night Brightness Dimmer Mask (Active only inside Reader) -->
+  <div id="brightness-mask" class="hidden" aria-hidden="true"></div>
 
   <!-- Toast Notification -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <!-- ===================== BOOKSHELF VIEW ===================== -->
+  <!-- ===================== BOOKSHELF VIEW (Modern Slate & Pure White Palette) ===================== -->
   <div id="bookshelf-view" class="bookshelf-view">
     <header class="app-navbar">
       <div class="navbar-inner">
@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.2.0</span>
+              <span id="app-version-badge" class="version-badge">v0.4.0</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -39,14 +39,14 @@
 
         <div class="header-actions">
           <div class="scan-btn-group">
-            <button id="btn-scan-library" class="btn btn-primary" type="button" title="按文件修改时间与指纹增量扫描书库">
+            <button id="btn-scan-library" class="btn btn-primary" type="button" title="按文件大小、修改时间与内容指纹增量扫描书库">
               <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M21 12a9 9 0 1 1-2.64-6.36" stroke-linecap="round"/>
                 <polyline points="21 3 21 9 15 9" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
               <span id="label-scan-btn">扫描书库</span>
             </button>
-            <button id="btn-force-scan" class="btn btn-primary-split" type="button" title="强制全量重扫文件指纹并刷新解析缓存（保留所有标签、书签与阅读状态）">
+            <button id="btn-force-scan" class="btn btn-primary-split" type="button" title="强制全量校验指纹并刷新解析缓存（保留所有标签、书签与阅读状态）">
               强制重扫
             </button>
           </div>
@@ -60,7 +60,7 @@
           <button id="btn-toggle-batch" class="btn btn-surface" type="button">
             批量整理
           </button>
-          <button id="btn-view-mode" class="btn btn-surface" type="button" title="切换卡片或列表视图">
+          <button id="btn-view-mode" class="btn btn-surface" type="button" title="切换卡片或紧凑列表视图">
             <span id="label-view-mode">列表</span>
           </button>
         </div>
@@ -95,7 +95,7 @@
               id="search-input"
               type="search"
               class="input search-input"
-              placeholder="搜索书名、作者、文件名或标签（支持简繁互通匹配）..."
+              placeholder="搜索书名、作者、文件名或标签（支持简繁互通与大小写忽略匹配）..."
               autocomplete="off"
             />
             <button id="btn-clear-search" class="btn-icon-clear hidden" type="button" aria-label="清空搜索">×</button>
@@ -122,7 +122,7 @@
           </div>
 
           <div class="filter-row">
-            <span class="filter-label">阅读进度</span>
+            <span class="filter-label">阅读状态</span>
             <div class="pill-group" id="filter-status-group">
               <button type="button" class="filter-pill active" data-status="all">全部</button>
               <button type="button" class="filter-pill" data-status="unread">未读 <em id="stat-unread">0</em></button>
@@ -160,11 +160,11 @@
         <div class="tag-filter-section">
           <div class="tag-filter-header">
             <span class="filter-label">标签组合</span>
-            <span class="tag-filter-hint">单击 <b>包含 (AND)</b> · 再点 <b>排除 (NOT)</b> · 三击取消</span>
+            <span class="tag-filter-hint">单击 <b>包含 (AND)</b> · 再点 <b>排除 (NOT)</b> · 三击取消（标签大小写自动归一）</span>
             <button type="button" id="btn-reset-filters" class="btn-link hidden">清空筛选条件</button>
           </div>
           <div id="tag-filter-list" class="tag-filter-list">
-            <span class="muted-text">暂无标签，可在「标签管理」或阅读器控制面板中直接创建</span>
+            <span class="muted-text">暂无标签，可在「标签管理」或阅读器底部面板中创建</span>
           </div>
         </div>
       </section>
@@ -195,7 +195,12 @@
       <main class="books-main">
         <div id="books-container" class="books-grid"></div>
         <div id="empty-state" class="empty-state hidden">
-          <div class="empty-icon">📚</div>
+          <div class="empty-icon-wrap">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+            </svg>
+          </div>
           <h3>书架暂无匹配书目</h3>
           <p id="empty-state-desc">将 .txt / .docx / .doc 文档放入挂载书库目录后，点击顶部「扫描书库」即可增量入库；也可尝试调整当前筛选条件。</p>
         </div>
@@ -208,32 +213,9 @@
     </div>
   </div>
 
-  <!-- ===================== READER VIEW ===================== -->
-  <div id="reader-view" class="reader-view hidden">
-    <!-- Persistent Top Mini-Bar (Always accessible without scrolling to bottom!) -->
-    <header id="reader-top-minibar" class="reader-top-minibar">
-      <button type="button" id="btn-minibar-back" class="minibar-back-btn" title="返回书架主页面">
-        <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-          <polyline points="15 18 9 12 15 6" stroke-linecap="round" stroke-linejoin="round"></polyline>
-        </svg>
-        <span>书架</span>
-      </button>
-
-      <button type="button" id="btn-minibar-title" class="minibar-title-btn" title="点击打开章节目录抽屉">
-        <span id="minibar-book-title" class="minibar-book-title"></span>
-        <span class="minibar-sep">·</span>
-        <span id="minibar-chapter-title" class="minibar-chapter-title"></span>
-      </button>
-
-      <div class="minibar-right-actions">
-        <button type="button" id="btn-minibar-toc" class="minibar-chip" title="打开章节目录抽屉">目录</button>
-        <button type="button" id="btn-minibar-organized" class="organized-switch-btn organized-compact" title="切换已整理状态">待整理</button>
-        <button type="button" id="btn-minibar-simplified" class="minibar-chip" title="切换简体与原文">原文</button>
-        <button type="button" id="btn-minibar-menu" class="minibar-chip minibar-chip-accent" title="呼出阅读控制面板">面板</button>
-      </div>
-    </header>
-
-    <!-- Scroll Mode Container -->
+  <!-- ===================== READER VIEW (Eye-Care Paper Themes + Center-Tap Bottom Sheet) ===================== -->
+  <div id="reader-view" class="reader-view hidden" data-reader-theme="parchment">
+    <!-- Scroll Mode Container (Tap center of text to open/close bottom control panel) -->
     <div id="reader-scroll-container" class="reader-scroll-container">
       <article class="reader-article" id="reader-scroll-article">
         <header class="chapter-header">
@@ -242,15 +224,16 @@
         </header>
         <div id="scroll-paragraphs" class="chapter-content"></div>
         <footer class="chapter-footer-nav">
-          <button type="button" id="btn-scroll-prev-chapter" class="btn btn-surface">上一章</button>
-          <button type="button" id="btn-scroll-open-menu" class="btn btn-surface">控制面板 / 目录</button>
-          <button type="button" id="btn-scroll-next-chapter" class="btn btn-primary">下一章</button>
+          <button type="button" id="btn-scroll-prev-chapter" class="reader-inline-btn">上一章</button>
+          <button type="button" id="btn-footer-back-shelf" class="reader-inline-btn">返回书架</button>
+          <button type="button" id="btn-scroll-next-chapter" class="reader-inline-btn reader-inline-primary">下一章</button>
         </footer>
       </article>
     </div>
 
-    <!-- Paginated Mode Container -->
+    <!-- Paginated Mode Container (Left 30% Prev | Center 40% Toggle Menu | Right 30% Next) -->
     <div id="reader-paged-container" class="reader-paged-container hidden">
+      <div id="paged-top-caption" class="paged-top-caption"></div>
       <div id="paged-viewport" class="paged-viewport">
         <div id="paged-columns" class="paged-columns"></div>
       </div>
@@ -259,38 +242,21 @@
     <!-- Subtle Bottom Reader Status Strip -->
     <div id="reader-status-strip" class="reader-status-strip">
       <span id="strip-chapter-name" class="strip-chapter-name"></span>
-      <span id="strip-progress-info" class="strip-progress-info"></span>
+      <span class="strip-right-wrap">
+        <span id="strip-bookmark-flag" class="strip-bookmark-flag hidden">已加书签</span>
+        <span id="strip-progress-info" class="strip-progress-info"></span>
+      </span>
     </div>
 
-    <!-- ===================== SLIDE-OVER CHAPTER TOC DRAWER ===================== -->
-    <div id="toc-drawer-backdrop" class="drawer-backdrop hidden" role="dialog" aria-modal="true" aria-label="章节目录抽屉">
-      <aside class="toc-drawer">
-        <div class="toc-drawer-header">
-          <div>
-            <h3 id="toc-drawer-book-title" class="toc-drawer-title">章节目录</h3>
-            <span class="muted-text">共 <strong id="toc-total-count">0</strong> 章</span>
-          </div>
-          <div class="toc-drawer-tools">
-            <button type="button" id="btn-toc-reverse" class="btn btn-sm btn-surface">倒序</button>
-            <button type="button" id="btn-close-toc-drawer" class="btn-icon-subtle" aria-label="关闭目录">×</button>
-          </div>
-        </div>
-        <div class="toc-search-box">
-          <input id="toc-search-input" type="search" class="input input-sm" placeholder="输入章节关键词快速定位..." />
-        </div>
-        <div id="toc-list" class="toc-list"></div>
-      </aside>
-    </div>
-
-    <!-- ===================== CENTER-TAP CALLOUT CONTROL PANEL ===================== -->
-    <div id="reader-menu-overlay" class="reader-menu-overlay hidden" role="dialog" aria-label="阅读器呼出控制面板">
-      <!-- Top Callout Bar with Prominent Back-to-Bookshelf Button -->
+    <!-- ===================== CENTER-TAP CALLOUT OVERLAY (Unobstructed Text + Compact Bottom Drawer) ===================== -->
+    <div id="reader-menu-overlay" class="reader-menu-overlay hidden" role="dialog" aria-label="阅读器控制面板">
+      <!-- Compact Single-Line Top Bar -->
       <div class="callout-top-bar">
-        <button type="button" id="btn-reader-back" class="callout-back-home-btn">
+        <button type="button" id="btn-reader-back" class="callout-back-home-btn" title="返回主书架（不跳出应用）">
           <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <polyline points="15 18 9 12 15 6" stroke-linecap="round" stroke-linejoin="round"></polyline>
           </svg>
-          <span>返回书架</span>
+          <span>书架</span>
         </button>
 
         <div class="callout-title-wrap">
@@ -299,189 +265,167 @@
         </div>
 
         <div class="callout-top-actions">
-          <button type="button" id="btn-callout-organized" class="organized-switch-btn" title="切换已整理标记">
+          <button type="button" id="btn-callout-organized" class="organized-switch-btn organized-compact" title="切换已整理标记">
             待整理
           </button>
           <button type="button" id="btn-callout-simplified" class="callout-chip-btn" title="切换简体与原文">
             原文
           </button>
-          <button type="button" id="btn-callout-quick-bookmark" class="callout-chip-btn" title="一键添加当前位置书签">
-            + 书签
+          <button type="button" id="btn-callout-quick-bookmark" class="callout-chip-btn" title="添加或删除当前页书签">
+            书签
           </button>
         </div>
       </div>
 
-      <!-- Center Transparent Tap Area to Dismiss Menu -->
-      <div id="callout-dismiss-zone" class="callout-dismiss-zone"></div>
+      <!-- Clear Un-dimmed Reading Text Tap Zone (Tap anywhere here to collapse menu) -->
+      <div id="callout-dismiss-zone" class="callout-dismiss-zone" title="点击正文收起面板"></div>
 
-      <!-- Expandable Sub-Panel Sheet inside Callout Panel -->
-      <div id="callout-subpanel" class="callout-subpanel hidden">
-        <!-- Subpanel: Quick Tags, Organized & Reading Status -->
-        <div id="panel-tags" class="subpanel-body hidden">
-          <div class="subpanel-header">
-            <strong>状态标记与快捷打 Tag</strong>
-            <span class="muted-text">自动同步至 SQLite 索引库</span>
-          </div>
-          <div class="quick-status-grid">
-            <div class="quick-status-row">
-              <span class="sub-label">整理与收藏</span>
-              <button type="button" id="btn-panel-organized" class="organized-switch-btn">待整理</button>
-              <button type="button" id="btn-panel-favorite" class="callout-chip-btn">☆ 收藏</button>
-            </div>
-            <div class="quick-status-row">
-              <span class="sub-label">阅读状态</span>
-              <div class="pill-group" id="reader-status-pills">
-                <button type="button" class="filter-pill" data-rstatus="unread">未读</button>
-                <button type="button" class="filter-pill" data-rstatus="reading">在读</button>
-                <button type="button" class="filter-pill" data-rstatus="finished">已读</button>
-                <button type="button" class="filter-pill" data-rstatus="dropped">弃读</button>
+      <!-- Moderate-Height Bottom Sheet / Drawer (Never blocks the whole text page) -->
+      <div class="callout-bottom-sheet">
+        <div id="callout-subpanel" class="callout-subpanel hidden">
+          <!-- Bottom Drawer 1: Chapter TOC -->
+          <div id="panel-toc" class="subpanel-body subpanel-toc hidden">
+            <div class="subpanel-compact-bar">
+              <strong>章节目录 (<span id="toc-total-count">0</span>)</strong>
+              <div class="subpanel-tools">
+                <input id="toc-search-input" type="search" class="reader-input-sm" placeholder="搜索章节..." />
+                <button type="button" id="btn-toc-reverse" class="callout-chip-btn">倒序</button>
               </div>
             </div>
-            <div class="quick-status-row">
-              <span class="sub-label">个人评分</span>
-              <div id="reader-rating-stars" class="star-picker"></div>
-            </div>
+            <div id="toc-list" class="toc-list"></div>
           </div>
 
-          <div class="quick-tag-block">
-            <div class="sub-label">当前书目已打标签（点击移除）</div>
-            <div id="reader-current-tags" class="tag-capsule-wrap"></div>
-          </div>
-
-          <div class="quick-tag-block">
-            <div class="sub-label">直接新建并打上 Tag（支持分类前缀如 题材:科幻、状态:完结）</div>
-            <form id="form-reader-new-tag" class="inline-form">
-              <input id="input-reader-new-tag" type="text" class="input input-sm" maxlength="48" placeholder="输入新标签名称，如 题材:科幻" />
-              <button type="submit" class="btn btn-sm btn-primary">+ 新建并打标</button>
-            </form>
-          </div>
-
-          <div class="quick-tag-block">
-            <div class="sub-label">常用 / 最近使用 Tag（点击一键切换）</div>
-            <div id="reader-recent-tags" class="tag-capsule-wrap"></div>
-          </div>
-        </div>
-
-        <!-- Subpanel: Bookmarks (Independent from Auto-Synced Progress) -->
-        <div id="panel-bookmarks" class="subpanel-body hidden">
-          <div class="subpanel-header">
-            <strong>书签管理</strong>
-            <span class="muted-text">与自动阅读进度分开独立存储</span>
-          </div>
-          <form id="form-add-bookmark" class="bookmark-add-form">
-            <input
-              id="input-bookmark-note"
-              type="text"
-              class="input input-sm"
-              maxlength="160"
-              placeholder="可选：输入简短备注（如 关键伏笔 / 精彩段落）..."
-            />
-            <button type="submit" class="btn btn-sm btn-primary">+ 记录当前位置</button>
-          </form>
-          <div id="bookmarks-list" class="bookmarks-list"></div>
-        </div>
-
-        <!-- Subpanel: Eye-Care Themes & Typography -->
-        <div id="panel-settings" class="subpanel-body hidden">
-          <div class="subpanel-header">
-            <strong>护眼主题与排版设置</strong>
-            <span class="muted-text">设置自动记忆</span>
-          </div>
-          <div class="settings-grid">
-            <div class="setting-row">
-              <span class="setting-label">护眼背景预设</span>
+          <!-- Bottom Drawer 2: Eye-Care Themes & Typography (Compact Bottom Drawer!) -->
+          <div id="panel-settings" class="subpanel-body subpanel-settings hidden">
+            <div class="compact-setting-line">
+              <span class="c-label">护眼背景</span>
               <div class="theme-swatches" id="theme-swatches">
                 <button type="button" class="theme-swatch swatch-white" data-set-theme="white">纯白</button>
-                <button type="button" class="theme-swatch swatch-parchment" data-set-theme="parchment">暖黄羊皮纸</button>
+                <button type="button" class="theme-swatch swatch-parchment" data-set-theme="parchment">羊皮纸</button>
                 <button type="button" class="theme-swatch swatch-green" data-set-theme="green">豆沙绿</button>
-                <button type="button" class="theme-swatch swatch-dark" data-set-theme="dark">深灰夜间</button>
-                <button type="button" class="theme-swatch swatch-oled" data-set-theme="oled">纯黑 OLED</button>
+                <button type="button" class="theme-swatch swatch-dark" data-set-theme="dark">深灰夜</button>
+                <button type="button" class="theme-swatch swatch-oled" data-set-theme="oled">纯黑</button>
               </div>
             </div>
 
-            <div class="setting-row">
-              <span class="setting-label">夜间亮度遮罩 <strong id="val-dimmer">0%</strong></span>
-              <input id="slider-dimmer" type="range" min="0" max="75" step="5" value="0" class="range-slider" />
+            <div class="compact-two-col">
+              <div class="compact-col-item">
+                <span class="c-label">遮罩 <b id="val-dimmer">0%</b></span>
+                <input id="slider-dimmer" type="range" min="0" max="75" step="5" value="0" class="range-slider" />
+              </div>
+              <div class="compact-col-item">
+                <span class="c-label">字号 <b id="val-fontsize">19</b></span>
+                <div class="mini-stepper">
+                  <button type="button" id="btn-font-dec" class="callout-chip-btn">A-</button>
+                  <input id="slider-fontsize" type="range" min="14" max="32" step="1" value="19" class="range-slider" />
+                  <button type="button" id="btn-font-inc" class="callout-chip-btn">A+</button>
+                </div>
+              </div>
             </div>
 
-            <div class="setting-row">
-              <span class="setting-label">翻页交互方式</span>
+            <div class="compact-three-col">
+              <div class="compact-col-item">
+                <span class="c-label">行高 <b id="val-lineheight">1.85</b></span>
+                <input id="slider-lineheight" type="range" min="1.4" max="2.4" step="0.05" value="1.85" class="range-slider" />
+              </div>
+              <div class="compact-col-item">
+                <span class="c-label">段距 <b id="val-paragap">14</b></span>
+                <input id="slider-paragap" type="range" min="0" max="28" step="2" value="14" class="range-slider" />
+              </div>
+              <div class="compact-col-item">
+                <span class="c-label">边距 <b id="val-paddingx">20</b></span>
+                <input id="slider-paddingx" type="range" min="10" max="48" step="2" value="20" class="range-slider" />
+              </div>
+            </div>
+
+            <div class="compact-setting-line compact-wrap-between">
               <div class="pill-group" id="page-mode-group">
-                <button type="button" class="filter-pill active" data-pagemode="scroll">上下滚动</button>
-                <button type="button" class="filter-pill" data-pagemode="paginated">点击/滑动翻页</button>
+                <button type="button" class="reader-pill active" data-pagemode="scroll">上下滚动</button>
+                <button type="button" class="reader-pill" data-pagemode="paginated">点击翻页</button>
               </div>
-            </div>
 
-            <div class="setting-row">
-              <span class="setting-label">离线繁简转换</span>
-              <select id="select-opencc-profile" class="select select-compact">
-                <option value="raw">原文显示（不转换）</option>
-                <option value="tw2sp">简体（含常见地区词汇映射）</option>
-                <option value="t2s">简体（仅繁体字形转简体）</option>
+              <div class="pill-group" id="font-family-group">
+                <button type="button" class="reader-pill active" data-font="sans">黑体</button>
+                <button type="button" class="reader-pill" data-font="serif">宋体</button>
+                <button type="button" class="reader-pill" data-font="kai">楷体</button>
+              </div>
+
+              <button type="button" id="btn-toggle-indent" class="reader-pill active">首行缩进</button>
+
+              <select id="select-opencc-profile" class="reader-select-sm" aria-label="繁简转换模式">
+                <option value="raw">原文</option>
+                <option value="tw2sp">简体(含词汇)</option>
+                <option value="t2s">简体(字形)</option>
               </select>
             </div>
+          </div>
 
-            <div class="setting-row">
-              <span class="setting-label">正文字体</span>
-              <div class="pill-group" id="font-family-group">
-                <button type="button" class="filter-pill active" data-font="sans">护眼黑体</button>
-                <button type="button" class="filter-pill" data-font="serif">人文宋体</button>
-                <button type="button" class="filter-pill" data-font="kai">温润楷体</button>
+          <!-- Bottom Drawer 3: Quick Tags, Organized & Reading Status -->
+          <div id="panel-tags" class="subpanel-body hidden">
+            <div class="compact-setting-line compact-wrap-between">
+              <div class="pill-group" id="reader-status-pills">
+                <button type="button" class="reader-pill" data-rstatus="unread">未读</button>
+                <button type="button" class="reader-pill" data-rstatus="reading">在读</button>
+                <button type="button" class="reader-pill" data-rstatus="finished">已读</button>
+                <button type="button" class="reader-pill" data-rstatus="dropped">弃读</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button type="button" id="btn-panel-organized" class="organized-switch-btn organized-compact">待整理</button>
+                <button type="button" id="btn-panel-favorite" class="callout-chip-btn">☆ 收藏</button>
+                <div id="reader-rating-stars" class="star-picker"></div>
               </div>
             </div>
 
-            <div class="setting-row">
-              <span class="setting-label">字号大小 <strong id="val-fontsize">19px</strong></span>
-              <div class="stepper-control">
-                <button type="button" id="btn-font-dec" class="btn btn-sm btn-surface">A-</button>
-                <input id="slider-fontsize" type="range" min="14" max="32" step="1" value="19" class="range-slider" />
-                <button type="button" id="btn-font-inc" class="btn btn-sm btn-surface">A+</button>
-              </div>
+            <form id="form-reader-new-tag" class="inline-form">
+              <input id="input-reader-new-tag" type="text" class="reader-input-sm" maxlength="48" placeholder="新建或关联标签（如 题材:科幻，大小写自动归一）" />
+              <button type="submit" class="callout-chip-btn active">+ 打标</button>
+            </form>
+
+            <div class="quick-tag-block">
+              <span class="c-label">已关联标签（点击移除）：</span>
+              <div id="reader-current-tags" class="tag-capsule-wrap"></div>
             </div>
 
-            <div class="setting-row">
-              <span class="setting-label">行高间距 <strong id="val-lineheight">1.85</strong></span>
-              <input id="slider-lineheight" type="range" min="1.4" max="2.4" step="0.05" value="1.85" class="range-slider" />
-            </div>
-
-            <div class="setting-row">
-              <span class="setting-label">段落间距 <strong id="val-paragap">14px</strong></span>
-              <input id="slider-paragap" type="range" min="0" max="28" step="2" value="14" class="range-slider" />
-            </div>
-
-            <div class="setting-row">
-              <span class="setting-label">左右页边距 <strong id="val-paddingx">20px</strong></span>
-              <input id="slider-paddingx" type="range" min="10" max="48" step="2" value="20" class="range-slider" />
-            </div>
-
-            <div class="setting-row">
-              <span class="setting-label">段落首行缩进</span>
-              <label class="toggle-label">
-                <input id="checkbox-indent" type="checkbox" checked />
-                <span>首行缩进 2 字符</span>
-              </label>
+            <div class="quick-tag-block">
+              <span class="c-label">常用 / 最近标签（点击切换）：</span>
+              <div id="reader-recent-tags" class="tag-capsule-wrap"></div>
             </div>
           </div>
-        </div>
-      </div>
 
-      <!-- Bottom Callout Control Dock -->
-      <div class="callout-bottom-dock">
-        <div class="chapter-scrub-row">
-          <button type="button" id="btn-dock-prev-chapter" class="callout-btn">上一章</button>
-          <div class="scrub-center">
-            <input id="slider-chapter-progress" type="range" min="0" max="0" step="1" value="0" class="range-slider" />
-            <div id="dock-progress-label" class="dock-progress-label">第 1 / 1 章</div>
+          <!-- Bottom Drawer 4: Bookmarks (Toggle Current Page + Jump/Note/Delete) -->
+          <div id="panel-bookmarks" class="subpanel-body hidden">
+            <form id="form-add-bookmark" class="inline-form">
+              <input
+                id="input-bookmark-note"
+                type="text"
+                class="reader-input-sm"
+                maxlength="160"
+                placeholder="可选：为当前页书签附加简短备注..."
+              />
+              <button type="submit" id="btn-panel-bookmark-action" class="callout-chip-btn active">+ 添加书签</button>
+            </form>
+            <div id="bookmarks-list" class="bookmarks-list"></div>
           </div>
-          <button type="button" id="btn-dock-next-chapter" class="callout-btn">下一章</button>
         </div>
 
-        <nav class="callout-nav-tabs" aria-label="阅读器控制项">
-          <button type="button" id="btn-dock-open-toc" class="callout-tab-btn">章节目录</button>
-          <button type="button" class="callout-tab-btn" data-panel="tags">标签 · 已整理</button>
-          <button type="button" class="callout-tab-btn" data-panel="bookmarks">书签 <span id="tab-bookmark-count"></span></button>
-          <button type="button" class="callout-tab-btn" data-panel="settings">护眼 · 排版</button>
-        </nav>
+        <!-- Bottom Control Dock -->
+        <div class="callout-bottom-dock">
+          <div class="chapter-scrub-row">
+            <button type="button" id="btn-dock-prev-chapter" class="callout-btn">上一章</button>
+            <div class="scrub-center">
+              <input id="slider-chapter-progress" type="range" min="0" max="0" step="1" value="0" class="range-slider" />
+              <div id="dock-progress-label" class="dock-progress-label">第 1 / 1 章</div>
+            </div>
+            <button type="button" id="btn-dock-next-chapter" class="callout-btn">下一章</button>
+          </div>
+
+          <nav class="callout-nav-tabs" aria-label="阅读器底部菜单">
+            <button type="button" class="callout-tab-btn" data-panel="toc">目录</button>
+            <button type="button" class="callout-tab-btn" data-panel="settings">护眼 · 排版</button>
+            <button type="button" class="callout-tab-btn" data-panel="tags">标签 · 整理</button>
+            <button type="button" class="callout-tab-btn" data-panel="bookmarks">书签 <span id="tab-bookmark-count"></span></button>
+          </nav>
+        </div>
       </div>
     </div>
   </div>
@@ -504,7 +448,7 @@
           <button type="button" class="chip-prefix" data-prefix="篇幅:">篇幅:</button>
         </div>
         <form id="form-create-tag" class="inline-form">
-          <input id="input-new-tag-name" type="text" class="input" maxlength="48" placeholder="输入标签名，如 题材:科幻、状态:完结、经典重读" />
+          <input id="input-new-tag-name" type="text" class="input" maxlength="48" placeholder="输入标签名（大小写自动合并，如 题材:科幻、SciFi）" />
           <button type="submit" class="btn btn-primary">新建标签</button>
         </form>
         <div id="tag-manager-list" class="tag-manager-list"></div>
@@ -562,10 +506,10 @@
           </label>
         </div>
         <div class="form-field">
-          <label>关联标签（点击勾选，或快速新建）</label>
+          <label>关联标签（点击勾选，或输入名称自动归一匹配/创建）</label>
           <div class="inline-form">
-            <input id="edit-book-quick-tag" type="text" class="input input-sm" maxlength="48" placeholder="快速新建标签，如 专题:年度书单" />
-            <button type="button" id="btn-edit-book-add-tag" class="btn btn-sm btn-surface">+ 新建</button>
+            <input id="edit-book-quick-tag" type="text" class="input input-sm" maxlength="48" placeholder="输入标签名，如 专题:年度书单" />
+            <button type="button" id="btn-edit-book-add-tag" class="btn btn-sm btn-surface">+ 添加</button>
           </div>
           <div id="edit-book-tags-picker" class="tag-capsule-wrap"></div>
         </div>
@@ -588,7 +532,11 @@
         <button type="button" class="btn-close-modal" data-close-modal="modal-batch-tags">×</button>
       </div>
       <div class="modal-body">
-        <p class="muted-text">点击标签切换操作：单击 <strong>+ 批量添加</strong>，再次点击 <strong>− 批量移除</strong>。</p>
+        <div class="inline-form">
+          <input id="batch-new-tag-input" type="text" class="input input-sm" maxlength="48" placeholder="输入标签名直接纳入批量添加（大小写自动归一）..." />
+          <button type="button" id="btn-batch-create-tag" class="btn btn-sm btn-surface">+ 纳入添加</button>
+        </div>
+        <p class="muted-text" style="margin:0">点击下方标签切换操作：单击 <strong>+ 批量添加</strong>，再次点击 <strong>− 批量移除</strong>。</p>
         <div id="batch-tags-picker" class="tag-capsule-wrap"></div>
         <div class="modal-footer">
           <span></span>

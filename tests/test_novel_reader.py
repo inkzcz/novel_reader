@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.2.0",
+            app_version="0.4.0",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -320,6 +320,72 @@ class NovelReaderTestCase(unittest.TestCase):
         # Re-open original client for tearDown cleanup symmetry
         self.client_cm = TestClient(self.app)
         self.client = self.client_cm.__enter__()
+
+    def test_08_case_insensitive_tag_normalization_and_merge(self) -> None:
+        books = {b["title"]: b["id"] for b in self.client.get("/api/books").json()["items"]}
+        b1 = books["远航纪事"]
+        b2 = books["星际观测档案"]
+        b3 = books["冰川考察手记"]
+
+        # 1) Create tag 'SciFi', then 'scifi' and 'SCIFI' -> must resolve to identical tag ID
+        t1 = self.client.post("/api/tags", json={"name": "SciFi"}).json()["tag"]
+        t2 = self.client.post("/api/tags", json={"name": "scifi"}).json()["tag"]
+        t3 = self.client.post("/api/tags", json={"name": "  SCIFI  "}).json()["tag"]
+        self.assertEqual(t1["id"], t2["id"])
+        self.assertEqual(t1["id"], t3["id"])
+
+        # 2) Single-book attach with '题材:SF' and batch attach with '题材：sf' + 'scifi'
+        self.client.post(f"/api/books/{b1}/tags", json={"name": "题材:SF"})
+        self.client.post(
+            "/api/books/batch",
+            json={
+                "book_ids": [b2, b3],
+                "add_tag_names": ["题材：sf", "scifi"],
+            },
+        )
+
+        all_tags = self.client.get("/api/tags").json()["items"]
+        self.assertEqual(len(all_tags), 2)  # Only 'SciFi' and '题材:SF'
+
+        # 3) Search & combinatorial filter using different casing
+        q_res = self.client.get("/api/books", params={"q": "SCIFI"}).json()
+        self.assertEqual({x["id"] for x in q_res["items"]}, {b2, b3})
+
+        inc_res = self.client.get("/api/books", params={"include_tag_names": "题材:sf,SCIFI"}).json()
+        self.assertEqual({x["id"] for x in inc_res["items"]}, {b2, b3})
+
+        exc_res = self.client.get(
+            "/api/books",
+            params={"include_tag_names": "题材:SF", "exclude_tag_names": "SCIFI"},
+        ).json()
+        self.assertEqual([x["id"] for x in exc_res["items"]], [b1])
+
+        # 4) Renaming an unrelated tag to a case-variant of an existing tag merges book associations
+        other_tag = self.client.post("/api/tags", json={"name": "Sci-Fiction"}).json()["tag"]
+        self.client.post(f"/api/books/{b1}/tags", json={"tag_id": other_tag["id"]})
+        merged = self.client.patch(f"/api/tags/{other_tag['id']}", json={"name": "scifi"}).json()["tag"]
+        self.assertEqual(merged["id"], t1["id"])
+
+        # Now b1, b2, b3 should all carry tag t1 ('SciFi')
+        final_scifi_books = self.client.get("/api/books", params={"include_tags": str(t1["id"])}).json()
+        self.assertEqual({x["id"] for x in final_scifi_books["items"]}, {b1, b2, b3})
+
+        # 5) Legacy DB startup migration: pre-existing case-variant rows merge cleanly on init_schema()
+        db = self.app.state.db
+        with db.session() as conn:
+            conn.execute("DROP INDEX IF EXISTS idx_tags_unique_norm")
+            c1 = conn.execute(
+                "INSERT INTO tags (name, name_norm, category, color, use_count, created_at) VALUES ('Classic', 'Classic', '', '', 1, '2026-01-01T00:00:00Z')"
+            ).lastrowid
+            c2 = conn.execute(
+                "INSERT INTO tags (name, name_norm, category, color, use_count, created_at) VALUES ('CLASSIC', 'CLASSIC', '', '', 1, '2026-01-01T00:00:00Z')"
+            ).lastrowid
+            conn.execute("INSERT INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, '2026-01-01T00:00:00Z')", (b1, c1))
+            conn.execute("INSERT INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, '2026-01-01T00:00:00Z')", (b2, c2))
+
+        db.init_schema()
+        classic_books = self.client.get("/api/books", params={"include_tag_names": "classic"}).json()
+        self.assertEqual({x["id"] for x in classic_books["items"]}, {b1, b2})
 
 
 if __name__ == "__main__":

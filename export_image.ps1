@@ -3,11 +3,11 @@
     构建并导出仅含单一版本号 Tag 的 novel_reader Docker 镜像 .tar 包（适配极空间 ZOS NAS 导入）。
 
 .DESCRIPTION
-    严格仅打单一版本号 Tag（如 novel_reader:0.2.0），绝不生成或附带 latest Tag，
+    严格仅打单一版本号 Tag（如 novel_reader:0.4.0），绝不生成或附带 latest Tag，
     确保导入极空间 NAS 后镜像列表中只出现单一版本镜像。
 
 .PARAMETER Version
-    镜像版本号（默认 0.2.0）。
+    镜像版本号（默认 0.4.0）。
 
 .PARAMETER Arch
     目标架构：amd64（默认，适配 x86_64 NAS）或 arm64。
@@ -17,12 +17,12 @@
 
 .EXAMPLE
     .\export_image.ps1
-    .\export_image.ps1 -Version 0.2.0 -Arch amd64
-    .\export_image.ps1 -Version 0.2.0 -Arch arm64
+    .\export_image.ps1 -Version 0.4.0 -Arch amd64
+    .\export_image.ps1 -Version 0.4.0 -Arch arm64
 #>
 
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.4.0",
     [ValidateSet("amd64", "arm64")]
     [string]$Arch = "amd64",
     [string]$OutputDir = ""

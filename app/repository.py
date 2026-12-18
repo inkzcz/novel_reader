@@ -1,4 +1,4 @@
-"""Repository layer for multi-dimensional filtering, tag management, reading progress, and bookmarks."""
+"""Repository layer for case-normalized tags, multi-dimensional filtering, progress, and bookmarks."""
 
 from __future__ import annotations
 
@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from app.converter import normalize_search_text, to_simplified
-from app.db import VALID_READING_STATUSES, Database, parse_tag_category, utc_now_iso
+from app.db import (
+    VALID_READING_STATUSES,
+    Database,
+    canonical_tag_key,
+    parse_tag_category,
+    utc_now_iso,
+)
 from app.parser import SUPPORTED_EXTENSIONS
 
 
@@ -87,11 +93,11 @@ class BookRepository:
         return removed
 
     def list_tags(self, q: str = "", simplified: bool = False, opencc_mode: str = "tw2sp") -> list[dict[str, Any]]:
-        q_norm = normalize_search_text(q)
+        q_norm = canonical_tag_key(q)
         params: list[Any] = []
         where_sql = ""
         if q_norm:
-            where_sql = "WHERE (t.name_norm LIKE ? OR t.name LIKE ?)"
+            where_sql = "WHERE (t.name_norm LIKE ? OR LOWER(t.name) LIKE LOWER(?))"
             params.extend([f"%{q_norm}%", f"%{q.strip()}%"])
 
         with self.db.session() as conn:
@@ -100,6 +106,7 @@ class BookRepository:
                 SELECT
                     t.id,
                     t.name,
+                    t.name_norm,
                     t.category,
                     t.color,
                     t.use_count,
@@ -115,7 +122,7 @@ class BookRepository:
                     CASE WHEN t.category = '' THEN 1 ELSE 0 END,
                     t.category ASC,
                     book_count DESC,
-                    t.name ASC
+                    t.name_norm ASC
                 """,
                 params,
             ).fetchall()
@@ -127,66 +134,91 @@ class BookRepository:
             result.append(item)
         return result
 
-    def create_or_get_tag(self, name: str, color: str = "") -> dict[str, Any]:
+    def _get_or_create_tag_in_conn(self, conn: sqlite3.Connection, name: str, color: str = "") -> dict[str, Any]:
         normalized_name, category = parse_tag_category(name)
         if not normalized_name:
             raise ValueError("Tag 名称不能为空。")
         if len(normalized_name) > 48:
             raise ValueError("Tag 名称长度不能超过 48 个字符。")
 
-        name_norm = normalize_search_text(normalized_name)
+        name_norm = canonical_tag_key(normalized_name)
+        if not name_norm:
+            raise ValueError("Tag 名称不能为空。")
+
+        existing = conn.execute(
+            "SELECT * FROM tags WHERE name_norm = ? OR LOWER(name) = LOWER(?) LIMIT 1",
+            (name_norm, normalized_name),
+        ).fetchone()
+        if existing:
+            return dict(existing)
+
         now = utc_now_iso()
+        cur = conn.execute(
+            """
+            INSERT INTO tags (name, name_norm, category, color, use_count, last_used_at, created_at)
+            VALUES (?, ?, ?, ?, 0, ?, ?)
+            """,
+            (normalized_name, name_norm, category, color.strip(), now, now),
+        )
+        created = conn.execute("SELECT * FROM tags WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(created)
 
+    def create_or_get_tag(self, name: str, color: str = "") -> dict[str, Any]:
+        """Case-insensitively match existing tag or create a new one if absent."""
         with self.db.session() as conn:
-            existing = conn.execute(
-                "SELECT * FROM tags WHERE name = ? OR name_norm = ? LIMIT 1",
-                (normalized_name, name_norm),
-            ).fetchone()
-            if existing:
-                return dict(existing)
-
-            cur = conn.execute(
-                """
-                INSERT INTO tags (name, name_norm, category, color, use_count, last_used_at, created_at)
-                VALUES (?, ?, ?, ?, 0, ?, ?)
-                """,
-                (normalized_name, name_norm, category, color.strip(), now, now),
-            )
-            tag_id = cur.lastrowid
-            created = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
-            return dict(created)
+            return self._get_or_create_tag_in_conn(conn, name=name, color=color)
 
     def update_tag(self, tag_id: int, name: str | None = None, color: str | None = None) -> dict[str, Any] | None:
+        """Rename or recolor a tag; if renamed to a case-equivalent existing tag, merge associations cleanly."""
         with self.db.session() as conn:
             existing = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
             if not existing:
                 return None
 
-            new_name = existing["name"]
-            new_category = existing["category"]
-            new_name_norm = existing["name_norm"]
-            if name is not None:
-                parsed_name, parsed_cat = parse_tag_category(name)
-                if not parsed_name:
-                    raise ValueError("Tag 名称不能为空。")
-                dup = conn.execute(
-                    "SELECT id FROM tags WHERE name = ? AND id != ?",
-                    (parsed_name, tag_id),
-                ).fetchone()
-                if dup:
-                    raise ValueError(f"已存在同名 Tag：{parsed_name}")
-                new_name = parsed_name
-                new_category = parsed_cat
-                new_name_norm = normalize_search_text(parsed_name)
-
             new_color = color.strip() if color is not None else existing["color"]
+            if name is None:
+                conn.execute("UPDATE tags SET color = ? WHERE id = ?", (new_color, tag_id))
+                row = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
+                return dict(row)
+
+            parsed_name, parsed_cat = parse_tag_category(name)
+            if not parsed_name:
+                raise ValueError("Tag 名称不能为空。")
+            new_norm = canonical_tag_key(parsed_name)
+
+            conflict = conn.execute(
+                "SELECT * FROM tags WHERE (name_norm = ? OR LOWER(name) = LOWER(?)) AND id != ? LIMIT 1",
+                (new_norm, parsed_name, tag_id),
+            ).fetchone()
+
+            if conflict is not None:
+                # Merge current tag into the case-equivalent target tag so no duplicate or lost associations occur
+                target_id = int(conflict["id"])
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at)
+                    SELECT book_id, ?, created_at FROM book_tags WHERE tag_id = ?
+                    """,
+                    (target_id, tag_id),
+                )
+                merged_use = int(conflict["use_count"] or 0) + int(existing["use_count"] or 0)
+                merged_last = max(conflict["last_used_at"] or "", existing["last_used_at"] or "") or utc_now_iso()
+                conn.execute(
+                    "UPDATE tags SET use_count = ?, last_used_at = ? WHERE id = ?",
+                    (merged_use, merged_last, target_id),
+                )
+                conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+                merged_row = conn.execute("SELECT * FROM tags WHERE id = ?", (target_id,)).fetchone()
+                return dict(merged_row)
+
+            # Same tag (including pure case-display change like 'scifi' -> 'SciFi') or brand new name
             conn.execute(
                 """
                 UPDATE tags
                 SET name = ?, name_norm = ?, category = ?, color = ?
                 WHERE id = ?
                 """,
-                (new_name, new_name_norm, new_category, new_color, tag_id),
+                (parsed_name, new_norm, parsed_cat, new_color, tag_id),
             )
             updated = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
             return dict(updated)
@@ -195,6 +227,22 @@ class BookRepository:
         with self.db.session() as conn:
             cur = conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
             return cur.rowcount > 0
+
+    def _resolve_tag_names_to_ids(self, conn: sqlite3.Connection, names: list[str] | None) -> list[int]:
+        if not names:
+            return []
+        resolved: list[int] = []
+        for raw in names:
+            canon = canonical_tag_key(raw)
+            if not canon:
+                continue
+            row = conn.execute("SELECT id FROM tags WHERE name_norm = ? LIMIT 1", (canon,)).fetchone()
+            if row:
+                resolved.append(int(row["id"]))
+            else:
+                # Unknown tag name in an AND include filter cannot match any book
+                resolved.append(-1)
+        return resolved
 
     def query_books(
         self,
@@ -208,6 +256,8 @@ class BookRepository:
         min_rating: int = 0,
         include_tag_ids: list[int] | None = None,
         exclude_tag_ids: list[int] | None = None,
+        include_tag_names: list[str] | None = None,
+        exclude_tag_names: list[str] | None = None,
         include_missing: bool = False,
         sort: str = "recent_read",
         page: int = 1,
@@ -215,113 +265,125 @@ class BookRepository:
         simplified: bool = False,
         opencc_mode: str = "tw2sp",
     ) -> dict[str, Any]:
-        conditions: list[str] = []
-        params: list[Any] = []
-
-        if not include_missing:
-            conditions.append("b.is_missing = 0")
-
-        if organized == "true":
-            conditions.append("b.organized = 1")
-        elif organized == "false":
-            conditions.append("b.organized = 0")
-
-        if reading_status in VALID_READING_STATUSES:
-            conditions.append("b.reading_status = ?")
-            params.append(reading_status)
-
-        norm_ext = ext.strip().lower()
-        if norm_ext and norm_ext != "all":
-            if not norm_ext.startswith("."):
-                norm_ext = f".{norm_ext}"
-            if norm_ext in SUPPORTED_EXTENSIONS:
-                conditions.append("b.ext = ?")
-                params.append(norm_ext)
-
-        if favorite:
-            conditions.append("b.is_favorite = 1")
-
-        if untagged:
-            conditions.append("NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)")
-
-        if min_rating > 0:
-            conditions.append("b.rating >= ?")
-            params.append(min_rating)
-
-        q_stripped = q.strip()
-        if q_stripped:
-            q_norm = normalize_search_text(q_stripped)
-            like_norm = f"%{q_norm}%"
-            like_raw = f"%{q_stripped}%"
-            conditions.append(
-                """
-                (
-                    b.title_norm LIKE ?
-                    OR b.author_norm LIKE ?
-                    OR b.filename_norm LIKE ?
-                    OR b.folder_norm LIKE ?
-                    OR b.title LIKE ?
-                    OR b.author LIKE ?
-                    OR EXISTS (
-                        SELECT 1
-                        FROM book_tags bt_q
-                        JOIN tags t_q ON t_q.id = bt_q.tag_id
-                        WHERE bt_q.book_id = b.id
-                          AND (t_q.name_norm LIKE ? OR t_q.name LIKE ?)
-                    )
-                )
-                """
-            )
-            params.extend([like_norm, like_norm, like_norm, like_norm, like_raw, like_raw, like_norm, like_raw])
-
-        clean_inc = sorted({int(tid) for tid in (include_tag_ids or []) if int(tid) > 0})
-        if clean_inc:
-            placeholders = ",".join("?" for _ in clean_inc)
-            conditions.append(
-                f"""
-                (
-                    SELECT COUNT(DISTINCT bt_in.tag_id)
-                    FROM book_tags bt_in
-                    WHERE bt_in.book_id = b.id
-                      AND bt_in.tag_id IN ({placeholders})
-                ) = ?
-                """
-            )
-            params.extend(clean_inc)
-            params.append(len(clean_inc))
-
-        clean_exc = sorted({int(tid) for tid in (exclude_tag_ids or []) if int(tid) > 0})
-        if clean_exc:
-            placeholders = ",".join("?" for _ in clean_exc)
-            conditions.append(
-                f"""
-                NOT EXISTS (
-                    SELECT 1
-                    FROM book_tags bt_ex
-                    WHERE bt_ex.book_id = b.id
-                      AND bt_ex.tag_id IN ({placeholders})
-                )
-                """
-            )
-            params.extend(clean_exc)
-
-        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
-        sort_map = {
-            "recent_read": "CASE WHEN b.last_read_at IS NULL THEN 1 ELSE 0 END ASC, b.last_read_at DESC, b.updated_at DESC, b.id DESC",
-            "updated_desc": "b.mtime_ns DESC, b.id DESC",
-            "created_desc": "b.created_at DESC, b.id DESC",
-            "title_asc": "b.title_norm ASC, b.id ASC",
-            "rating_desc": "b.rating DESC, b.is_favorite DESC, b.title_norm ASC",
-            "size_desc": "b.file_size DESC, b.id DESC",
-        }
-        order_sql = sort_map.get(sort, sort_map["recent_read"])
-
-        safe_page = max(1, page)
-        safe_size = max(1, min(200, page_size))
-        offset = (safe_page - 1) * safe_size
-
         with self.db.session() as conn:
+            conditions: list[str] = []
+            params: list[Any] = []
+
+            if not include_missing:
+                conditions.append("b.is_missing = 0")
+
+            if organized == "true":
+                conditions.append("b.organized = 1")
+            elif organized == "false":
+                conditions.append("b.organized = 0")
+
+            if reading_status in VALID_READING_STATUSES:
+                conditions.append("b.reading_status = ?")
+                params.append(reading_status)
+
+            norm_ext = ext.strip().lower()
+            if norm_ext and norm_ext != "all":
+                if not norm_ext.startswith("."):
+                    norm_ext = f".{norm_ext}"
+                if norm_ext in SUPPORTED_EXTENSIONS:
+                    conditions.append("b.ext = ?")
+                    params.append(norm_ext)
+
+            if favorite:
+                conditions.append("b.is_favorite = 1")
+
+            if untagged:
+                conditions.append("NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)")
+
+            if min_rating > 0:
+                conditions.append("b.rating >= ?")
+                params.append(min_rating)
+
+            q_stripped = q.strip()
+            if q_stripped:
+                q_norm = normalize_search_text(q_stripped)
+                like_norm = f"%{q_norm}%"
+                like_raw = f"%{q_stripped}%"
+                conditions.append(
+                    """
+                    (
+                        b.title_norm LIKE ?
+                        OR b.author_norm LIKE ?
+                        OR b.filename_norm LIKE ?
+                        OR b.folder_norm LIKE ?
+                        OR LOWER(b.title) LIKE LOWER(?)
+                        OR LOWER(b.author) LIKE LOWER(?)
+                        OR EXISTS (
+                            SELECT 1
+                            FROM book_tags bt_q
+                            JOIN tags t_q ON t_q.id = bt_q.tag_id
+                            WHERE bt_q.book_id = b.id
+                              AND (t_q.name_norm LIKE ? OR LOWER(t_q.name) LIKE LOWER(?))
+                        )
+                    )
+                    """
+                )
+                params.extend([like_norm, like_norm, like_norm, like_norm, like_raw, like_raw, like_norm, like_raw])
+
+            inc_ids = {int(tid) for tid in (include_tag_ids or []) if int(tid) > 0}
+            for resolved_id in self._resolve_tag_names_to_ids(conn, include_tag_names):
+                inc_ids.add(resolved_id)
+
+            if -1 in inc_ids:
+                return {"total": 0, "page": max(1, page), "page_size": page_size, "items": []}
+
+            clean_inc = sorted(inc_ids)
+            if clean_inc:
+                placeholders = ",".join("?" for _ in clean_inc)
+                conditions.append(
+                    f"""
+                    (
+                        SELECT COUNT(DISTINCT bt_in.tag_id)
+                        FROM book_tags bt_in
+                        WHERE bt_in.book_id = b.id
+                          AND bt_in.tag_id IN ({placeholders})
+                    ) = ?
+                    """
+                )
+                params.extend(clean_inc)
+                params.append(len(clean_inc))
+
+            exc_ids = {int(tid) for tid in (exclude_tag_ids or []) if int(tid) > 0}
+            for resolved_id in self._resolve_tag_names_to_ids(conn, exclude_tag_names):
+                if resolved_id > 0:
+                    exc_ids.add(resolved_id)
+
+            clean_exc = sorted(exc_ids)
+            if clean_exc:
+                placeholders = ",".join("?" for _ in clean_exc)
+                conditions.append(
+                    f"""
+                    NOT EXISTS (
+                        SELECT 1
+                        FROM book_tags bt_ex
+                        WHERE bt_ex.book_id = b.id
+                          AND bt_ex.tag_id IN ({placeholders})
+                    )
+                    """
+                )
+                params.extend(clean_exc)
+
+            where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+            sort_map = {
+                "recent_read": "CASE WHEN b.last_read_at IS NULL THEN 1 ELSE 0 END ASC, b.last_read_at DESC, b.updated_at DESC, b.id DESC",
+                "updated_desc": "b.mtime_ns DESC, b.id DESC",
+                "created_desc": "b.created_at DESC, b.id DESC",
+                "title_asc": "b.title_norm ASC, b.id ASC",
+                "rating_desc": "b.rating DESC, b.is_favorite DESC, b.title_norm ASC",
+                "size_desc": "b.file_size DESC, b.id DESC",
+            }
+            order_sql = sort_map.get(sort, sort_map["recent_read"])
+
+            safe_page = max(1, page)
+            safe_size = max(1, min(200, page_size))
+            offset = (safe_page - 1) * safe_size
+
             total_row = conn.execute(
                 f"SELECT COUNT(*) AS cnt FROM books b {where_sql}",
                 params,
@@ -407,7 +469,7 @@ class BookRepository:
             ORDER BY
                 CASE WHEN t.category = '' THEN 1 ELSE 0 END,
                 t.category ASC,
-                t.name ASC
+                t.name_norm ASC
             """,
             book_ids,
         ).fetchall()
@@ -556,20 +618,20 @@ class BookRepository:
         if tag_id is None and not (tag_name and tag_name.strip()):
             raise ValueError("必须提供 tag_id 或 tag_name。")
 
-        if tag_id is None:
-            tag = self.create_or_get_tag(tag_name or "", color=color)
-            resolved_tag_id = int(tag["id"])
-        else:
-            resolved_tag_id = int(tag_id)
-
         now = utc_now_iso()
         with self.db.session() as conn:
             book_exists = conn.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone()
             if not book_exists:
                 return None
-            tag_exists = conn.execute("SELECT 1 FROM tags WHERE id = ?", (resolved_tag_id,)).fetchone()
-            if not tag_exists:
-                raise ValueError("指定的 Tag 不存在。")
+
+            if tag_id is None:
+                tag = self._get_or_create_tag_in_conn(conn, name=tag_name or "", color=color)
+                resolved_tag_id = int(tag["id"])
+            else:
+                resolved_tag_id = int(tag_id)
+                tag_exists = conn.execute("SELECT 1 FROM tags WHERE id = ?", (resolved_tag_id,)).fetchone()
+                if not tag_exists:
+                    raise ValueError("指定的 Tag 不存在。")
 
             cur = conn.execute(
                 "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
@@ -636,8 +698,13 @@ class BookRepository:
                     [*params, *clean_ids],
                 )
 
-            add_tag_ids = sorted({int(tid) for tid in (payload.get("add_tag_ids") or []) if int(tid) > 0})
-            for tid in add_tag_ids:
+            add_tag_set = {int(tid) for tid in (payload.get("add_tag_ids") or []) if int(tid) > 0}
+            for raw_name in payload.get("add_tag_names") or []:
+                if raw_name and str(raw_name).strip():
+                    tag_dict = self._get_or_create_tag_in_conn(conn, str(raw_name))
+                    add_tag_set.add(int(tag_dict["id"]))
+
+            for tid in sorted(add_tag_set):
                 for bid in clean_ids:
                     conn.execute(
                         "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
@@ -648,12 +715,20 @@ class BookRepository:
                     (len(clean_ids), now, tid),
                 )
 
-            remove_tag_ids = sorted({int(tid) for tid in (payload.get("remove_tag_ids") or []) if int(tid) > 0})
-            if remove_tag_ids:
-                tag_ph = ",".join("?" for _ in remove_tag_ids)
+            remove_tag_set = {int(tid) for tid in (payload.get("remove_tag_ids") or []) if int(tid) > 0}
+            for raw_name in payload.get("remove_tag_names") or []:
+                canon = canonical_tag_key(str(raw_name))
+                if canon:
+                    r = conn.execute("SELECT id FROM tags WHERE name_norm = ? LIMIT 1", (canon,)).fetchone()
+                    if r:
+                        remove_tag_set.add(int(r["id"]))
+
+            if remove_tag_set:
+                rem_list = sorted(remove_tag_set)
+                tag_ph = ",".join("?" for _ in rem_list)
                 conn.execute(
                     f"DELETE FROM book_tags WHERE book_id IN ({placeholders}) AND tag_id IN ({tag_ph})",
-                    [*clean_ids, *remove_tag_ids],
+                    [*clean_ids, *rem_list],
                 )
 
         return len(clean_ids)

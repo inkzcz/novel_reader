@@ -56,6 +56,8 @@ class BatchBooksUpdateRequest(BaseModel):
     rating: int | None = Field(default=None, ge=0, le=5)
     add_tag_ids: list[int] | None = None
     remove_tag_ids: list[int] | None = None
+    add_tag_names: list[str] | None = None
+    remove_tag_names: list[str] | None = None
 
 
 class ReadingProgressRequest(BaseModel):
@@ -77,6 +79,12 @@ class BookmarkCreateRequest(BaseModel):
 
 class BookmarkNoteUpdateRequest(BaseModel):
     note: str = Field(default="", max_length=200)
+
+
+def _parse_csv_strs(raw: str) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    return [p.strip() for p in raw.split(",") if p.strip()]
 
 
 def _parse_csv_ints(raw: str) -> list[int]:
@@ -236,6 +244,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         min_rating: int = Query(default=0, ge=0, le=5),
         include_tags: str = Query(default=""),
         exclude_tags: str = Query(default=""),
+        include_tag_names: str = Query(default=""),
+        exclude_tag_names: str = Query(default=""),
         include_missing: bool = Query(default=False),
         sort: str = Query(default="recent_read"),
         page: int = Query(default=1, ge=1),
@@ -253,6 +263,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             min_rating=min_rating,
             include_tag_ids=_parse_csv_ints(include_tags),
             exclude_tag_ids=_parse_csv_ints(exclude_tags),
+            include_tag_names=_parse_csv_strs(include_tag_names),
+            exclude_tag_names=_parse_csv_strs(exclude_tag_names),
             include_missing=include_missing,
             sort=sort,
             page=page,

@@ -1,16 +1,20 @@
-"""SQLite (WAL mode) persistent database and index schema for novel_reader."""
+"""SQLite (WAL mode) persistent database, indices, and non-destructive schema migrations."""
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.converter import normalize_search_text
 
-SCHEMA_VERSION = 2
+
+SCHEMA_VERSION = 3
 VALID_READING_STATUSES = {"unread", "reading", "finished", "dropped"}
+_SPACE_RE = re.compile(r"\s+")
 
 
 def utc_now_iso() -> str:
@@ -18,8 +22,8 @@ def utc_now_iso() -> str:
 
 
 def parse_tag_category(tag_name: str) -> tuple[str, str]:
-    """Normalize tag name and extract optional category prefix (e.g. '题材:科幻' -> ('题材:科幻', '题材'))."""
-    cleaned = tag_name.strip()
+    """Normalize tag whitespace/colon and extract optional category prefix (e.g. '题材: SciFi' -> ('题材:SciFi', '题材'))."""
+    cleaned = _SPACE_RE.sub(" ", tag_name.strip())
     if "：" in cleaned and ":" not in cleaned:
         prefix, rest = cleaned.split("：", 1)
         if prefix.strip() and rest.strip():
@@ -31,6 +35,12 @@ def parse_tag_category(tag_name: str) -> tuple[str, str]:
         if prefix and rest:
             return f"{prefix}:{rest}", prefix
     return cleaned, ""
+
+
+def canonical_tag_key(tag_name: str) -> str:
+    """Return case-insensitive & Simplified/Traditional canonical key for tag deduplication and matching."""
+    parsed_name, _ = parse_tag_category(tag_name)
+    return normalize_search_text(parsed_name)
 
 
 class Database:
@@ -46,7 +56,7 @@ class Database:
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=8000;")
         conn.execute("PRAGMA temp_store=MEMORY;")
-        conn.execute("PRAGMA cache_size=-4000;")  # Cap SQLite page cache around ~4MB
+        conn.execute("PRAGMA cache_size=-4000;")
         return conn
 
     @contextmanager
@@ -62,7 +72,7 @@ class Database:
             conn.close()
 
     def init_schema(self) -> None:
-        """Create or upgrade schema non-destructively so container upgrades retain 100% of user data."""
+        """Create or upgrade schema non-destructively and consolidate any legacy case-duplicate tags."""
         with self.session() as conn:
             conn.executescript(
                 """
@@ -93,7 +103,6 @@ class Database:
                     last_read_at TEXT
                 );
 
-                -- Core query indices: fingerprint, organize_status (organized), read_status (reading_status), format, path
                 CREATE INDEX IF NOT EXISTS idx_books_content_hash ON books(content_hash);
                 CREATE INDEX IF NOT EXISTS idx_books_organized ON books(organized);
                 CREATE INDEX IF NOT EXISTS idx_books_reading_status ON books(reading_status);
@@ -149,7 +158,6 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_bookmarks_book_created ON bookmarks(book_id, created_at DESC);
 
-                -- Persistent SQLite chapter & file byte-offset index (survives container upgrades without re-parsing)
                 CREATE TABLE IF NOT EXISTS chapter_indices (
                     book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
                     parser_version INTEGER NOT NULL,
@@ -163,7 +171,59 @@ class Database:
                 );
                 """
             )
+            self._consolidate_case_duplicate_tags(conn)
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_norm ON tags(name_norm);")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+
+    @staticmethod
+    def _consolidate_case_duplicate_tags(conn: sqlite3.Connection) -> None:
+        """Merge any existing case-variant tags (e.g. 'SciFi' and 'scifi') while preserving all book associations."""
+        rows = conn.execute(
+            "SELECT id, name, name_norm, category, use_count, last_used_at FROM tags ORDER BY id ASC"
+        ).fetchall()
+        if not rows:
+            return
+
+        primary_by_canon: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            tag_id = int(r["id"])
+            parsed_name, parsed_cat = parse_tag_category(r["name"])
+            canon = canonical_tag_key(parsed_name)
+            if not canon:
+                continue
+
+            if canon not in primary_by_canon:
+                primary_by_canon[canon] = {
+                    "id": tag_id,
+                    "name": parsed_name,
+                    "category": parsed_cat,
+                    "use_count": int(r["use_count"] or 0),
+                    "last_used_at": r["last_used_at"] or "",
+                }
+                if r["name_norm"] != canon or r["category"] != parsed_cat or r["name"] != parsed_name:
+                    conn.execute(
+                        "UPDATE tags SET name = ?, name_norm = ?, category = ? WHERE id = ?",
+                        (parsed_name, canon, parsed_cat, tag_id),
+                    )
+            else:
+                primary = primary_by_canon[canon]
+                primary_id = primary["id"]
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at)
+                    SELECT book_id, ?, created_at FROM book_tags WHERE tag_id = ?
+                    """,
+                    (primary_id, tag_id),
+                )
+                merged_use = primary["use_count"] + int(r["use_count"] or 0)
+                merged_last = max(primary["last_used_at"], r["last_used_at"] or "")
+                primary["use_count"] = merged_use
+                primary["last_used_at"] = merged_last
+                conn.execute(
+                    "UPDATE tags SET use_count = ?, last_used_at = ? WHERE id = ?",
+                    (merged_use, merged_last or None, primary_id),
+                )
+                conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
 
 
 def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
