@@ -1,11 +1,11 @@
 /* =========================================================
-   novel_reader v0.4.0 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.3.0 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
   "use strict";
 
-  const STORAGE_KEY = "novel_reader_prefs_v4";
+  const STORAGE_KEY = "novel_reader_prefs_v3";
 
   const READER_THEME_META_COLORS = {
     white: "#FFFFFF",
