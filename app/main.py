@@ -1,4 +1,4 @@
-"""FastAPI application entry point for novel_reader with non-blocking startup."""
+"""FastAPI application entry point for novel_reader with non-blocking startup and exclusion rules."""
 
 from __future__ import annotations
 
@@ -30,6 +30,22 @@ class TagCreateRequest(BaseModel):
 class TagUpdateRequest(BaseModel):
     name: str | None = Field(default=None, max_length=48)
     color: str | None = Field(default=None, max_length=24)
+
+
+class ExcludeRuleCreateRequest(BaseModel):
+    pattern: str = Field(..., min_length=1, max_length=200)
+    rule_type: str = Field(default="auto", max_length=16)
+    note: str = Field(default="", max_length=120)
+    apply_now: bool = Field(default=True)
+    purge: bool = Field(default=False)
+
+
+class ExcludeRuleUpdateRequest(BaseModel):
+    pattern: str | None = Field(default=None, max_length=200)
+    rule_type: str | None = Field(default=None, max_length=16)
+    note: str | None = Field(default=None, max_length=120)
+    enabled: bool | None = None
+    apply_now: bool = Field(default=True)
 
 
 class BookUpdateRequest(BaseModel):
@@ -122,14 +138,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        # Fast schema initialization (<5ms) so Web server listens immediately without blocking
         db.init_schema()
         if settings.scan_on_startup == "always":
             scanner.start_async_scan(force=False)
         elif settings.scan_on_startup == "auto" and repo.count_books() == 0:
             scanner.start_async_scan(force=False)
         elif settings.scan_on_startup == "sync":
-            # Optional synchronous mode reserved for deterministic test fixtures
             scanner.scan(force=False)
         yield
 
@@ -167,6 +181,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             "scan_status": scanner.get_status(),
         }
 
+    @application.get("/api/library/folders")
+    def library_folders() -> dict[str, Any]:
+        return {"items": repo.list_library_folders(settings.novels_dir)}
+
     @application.get("/api/library/scan/status")
     def scan_status() -> dict[str, Any]:
         return {
@@ -198,6 +216,59 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     def purge_missing() -> dict[str, Any]:
         removed = repo.purge_missing_books(cache_dir=settings.cache_dir)
         return {"removed": removed, "stats": repo.get_library_stats()}
+
+    # --- Selective Folder / File Exclusion Rule Routes ---
+
+    @application.get("/api/exclusions")
+    def list_exclusions() -> dict[str, Any]:
+        return repo.list_exclude_rules()
+
+    @application.post("/api/exclusions", status_code=201)
+    def create_exclusion(req: ExcludeRuleCreateRequest) -> dict[str, Any]:
+        try:
+            result = repo.create_exclude_rule(
+                pattern=req.pattern,
+                rule_type=req.rule_type,
+                note=req.note,
+                apply_now=req.apply_now,
+                purge=req.purge,
+                cache_dir=settings.cache_dir,
+            )
+            return {**result, "stats": repo.get_library_stats()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.patch("/api/exclusions/{rule_id}")
+    def update_exclusion(rule_id: int, req: ExcludeRuleUpdateRequest) -> dict[str, Any]:
+        try:
+            result = repo.update_exclude_rule(
+                rule_id,
+                pattern=req.pattern,
+                rule_type=req.rule_type,
+                note=req.note,
+                enabled=req.enabled,
+                apply_now=req.apply_now,
+                cache_dir=settings.cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if result is None:
+            raise HTTPException(status_code=404, detail="排除规则不存在。")
+        return {**result, "stats": repo.get_library_stats()}
+
+    @application.delete("/api/exclusions/{rule_id}")
+    def delete_exclusion(rule_id: int) -> dict[str, Any]:
+        result = repo.delete_exclude_rule(rule_id, apply_now=True, cache_dir=settings.cache_dir)
+        if result is None:
+            raise HTTPException(status_code=404, detail="排除规则不存在。")
+        return {**result, "stats": repo.get_library_stats()}
+
+    @application.post("/api/exclusions/apply")
+    def apply_exclusions(purge: bool = Query(default=False)) -> dict[str, Any]:
+        applied = repo.apply_exclude_rules(purge=purge, cache_dir=settings.cache_dir)
+        return {"applied": applied, "stats": repo.get_library_stats()}
+
+    # --- Tags & Books Routes ---
 
     @application.get("/api/tags")
     def list_tags(
@@ -247,6 +318,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         include_tag_names: str = Query(default=""),
         exclude_tag_names: str = Query(default=""),
         include_missing: bool = Query(default=False),
+        include_excluded: bool = Query(default=False),
         sort: str = Query(default="recent_read"),
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=48, ge=1, le=200),
@@ -266,6 +338,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             include_tag_names=_parse_csv_strs(include_tag_names),
             exclude_tag_names=_parse_csv_strs(exclude_tag_names),
             include_missing=include_missing,
+            include_excluded=include_excluded,
             sort=sort,
             page=page,
             page_size=page_size,

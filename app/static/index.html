@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.3.0</span>
+              <span id="app-version-badge" class="version-badge">v0.4.0</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -39,7 +39,7 @@
 
         <div class="header-actions">
           <div class="scan-btn-group">
-            <button id="btn-scan-library" class="btn btn-primary" type="button" title="按文件大小、修改时间与内容指纹增量扫描书库">
+            <button id="btn-scan-library" class="btn btn-primary" type="button" title="按文件大小、修改时间与内容指纹增量扫描书库（自动跳过排除目录）">
               <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M21 12a9 9 0 1 1-2.64-6.36" stroke-linecap="round"/>
                 <polyline points="21 3 21 9 15 9" stroke-linecap="round" stroke-linejoin="round"/>
@@ -53,6 +53,9 @@
 
           <button id="btn-global-simplified" class="btn btn-surface" type="button" title="切换全局简繁显示">
             <span id="label-global-simplified">原文</span>
+          </button>
+          <button id="btn-open-exclusions" class="btn btn-surface" type="button" title="管理扫描排除目录、文件与通配符规则">
+            <span id="label-exclusions-btn">排除规则</span>
           </button>
           <button id="btn-open-tag-manager" class="btn btn-surface" type="button">
             标签管理
@@ -202,7 +205,7 @@
             </svg>
           </div>
           <h3>书架暂无匹配书目</h3>
-          <p id="empty-state-desc">将 .txt / .docx / .doc 文档放入挂载书库目录后，点击顶部「扫描书库」即可增量入库；也可尝试调整当前筛选条件。</p>
+          <p id="empty-state-desc">将 .txt / .docx / .doc 文档放入挂载书库目录后，点击顶部「扫描书库」即可增量入库；也可检查「排除规则」或调整筛选条件。</p>
         </div>
         <div id="pagination-bar" class="pagination-bar hidden">
           <button type="button" id="btn-page-prev" class="btn btn-surface btn-sm">上一页</button>
@@ -252,7 +255,7 @@
     <div id="reader-menu-overlay" class="reader-menu-overlay hidden" role="dialog" aria-label="阅读器控制面板">
       <!-- Compact Single-Line Top Bar -->
       <div class="callout-top-bar">
-        <button type="button" id="btn-reader-back" class="callout-back-home-btn" title="返回主书架（不跳出应用）">
+        <button type="button" id="btn-reader-back" class="callout-back-home-btn" title="返回主书架（仅退回应用内上一级）">
           <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <polyline points="15 18 9 12 15 6" stroke-linecap="round" stroke-linejoin="round"></polyline>
           </svg>
@@ -268,11 +271,11 @@
           <button type="button" id="btn-callout-organized" class="organized-switch-btn organized-compact" title="切换已整理标记">
             待整理
           </button>
-          <button type="button" id="btn-callout-simplified" class="callout-chip-btn" title="切换简体与原文">
-            原文
+          <button type="button" id="btn-callout-simplified" class="callout-chip-btn" title="切换离线简体转换与原文">
+            简体/原文: 原文
           </button>
           <button type="button" id="btn-callout-quick-bookmark" class="callout-chip-btn" title="添加或删除当前页书签">
-            书签
+            + 书签
           </button>
         </div>
       </div>
@@ -353,9 +356,9 @@
               <button type="button" id="btn-toggle-indent" class="reader-pill active">首行缩进</button>
 
               <select id="select-opencc-profile" class="reader-select-sm" aria-label="繁简转换模式">
-                <option value="raw">原文</option>
+                <option value="raw">原文显示</option>
                 <option value="tw2sp">简体(含词汇)</option>
-                <option value="t2s">简体(字形)</option>
+                <option value="t2s">简体(仅字形)</option>
               </select>
             </div>
           </div>
@@ -432,7 +435,101 @@
 
   <!-- ===================== MODALS ===================== -->
 
-  <!-- Modal 1: Tag Manager -->
+  <!-- Modal 1: Exclusion Rules Manager (New in v0.4.0!) -->
+  <div id="modal-exclusions" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="排除规则管理">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div>
+          <h3>排除文件夹 / 文件规则</h3>
+          <p class="muted-text" style="margin:3px 0 0">扫描时直接在目录级剪枝跳过以降低磁盘 I/O；仅作用于书架 SQLite 索引，绝不修改或删除磁盘源文件。</p>
+        </div>
+        <button type="button" class="btn-close-modal" data-close-modal="modal-exclusions">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="prefix-helper-row">
+          <span class="muted-text">常用规则示例：</span>
+          <button type="button" class="chip-exclude-tpl" data-tpl="backups/">backups/</button>
+          <button type="button" class="chip-exclude-tpl" data-tpl="quarantine/">quarantine/</button>
+          <button type="button" class="chip-exclude-tpl" data-tpl=".metadata/">.metadata/</button>
+          <button type="button" class="chip-exclude-tpl" data-tpl="*.tmp">*.tmp</button>
+          <button type="button" class="chip-exclude-tpl" data-tpl="~$*">~$*</button>
+        </div>
+
+        <form id="form-create-exclusion" class="exclusion-form">
+          <input
+            id="input-exclude-pattern"
+            type="text"
+            class="input"
+            maxlength="200"
+            placeholder="输入相对路径或通配符（如 backups/、notes/draft.txt、*.tmp）"
+            required
+          />
+          <input
+            id="input-exclude-note"
+            type="text"
+            class="input input-note-narrow"
+            maxlength="80"
+            placeholder="备注（可选）"
+          />
+          <button type="submit" class="btn btn-primary">+ 添加规则</button>
+        </form>
+
+        <div id="exclusion-folders-block" class="exclusion-folders-block hidden">
+          <span class="muted-text">书库现有子目录（点击一键加入排除）：</span>
+          <div id="exclusion-folders-list" class="tag-capsule-wrap"></div>
+        </div>
+
+        <div id="exclusion-rules-list" class="tag-manager-list"></div>
+
+        <div class="modal-footer exclusion-footer">
+          <span id="exclusion-summary-text" class="muted-text">已隐藏命中记录 0 册</span>
+          <div class="modal-footer-btns">
+            <button type="button" id="btn-apply-exclusions-hide" class="btn btn-surface btn-sm" title="重新比对当前启用规则并隐藏命中书目">
+              同步隐藏状态
+            </button>
+            <button type="button" id="btn-apply-exclusions-purge" class="btn btn-danger-outline btn-sm" title="从 SQLite 索引库与缓存中移除已命中规则的旧记录（绝不改动磁盘源文件）">
+              清理已命中索引记录
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Quick Exclude File / Folder Shortcut from Bookshelf Card -->
+  <div id="modal-quick-exclude" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="快捷排除文件或文件夹">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>排除文件或所在文件夹</h3>
+        <button type="button" class="btn-close-modal" data-close-modal="modal-quick-exclude">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="quick-exclude-info">
+          <strong id="qe-book-title"></strong>
+          <div id="qe-book-path" class="muted-text" style="word-break:break-all;margin-top:3px;"></div>
+        </div>
+
+        <div class="quick-exclude-options">
+          <button type="button" id="btn-qe-file" class="qe-action-card">
+            <div class="qe-card-title">仅排除此文件</div>
+            <div id="qe-file-pattern" class="qe-card-pattern"></div>
+          </button>
+
+          <button type="button" id="btn-qe-folder" class="qe-action-card">
+            <div class="qe-card-title">排除所在文件夹（目录级剪枝跳过）</div>
+            <div id="qe-folder-pattern" class="qe-card-pattern"></div>
+          </button>
+        </div>
+
+        <label class="toggle-label muted-text">
+          <input type="checkbox" id="checkbox-qe-purge" />
+          <span>同时从 SQLite 索引库清理命中记录（不勾选则仅从书架隐藏；磁盘源文件均绝不改动）</span>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3: Tag Manager -->
   <div id="modal-tag-manager" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="标签管理">
     <div class="modal-card">
       <div class="modal-header">
@@ -456,7 +553,7 @@
     </div>
   </div>
 
-  <!-- Modal 2: Edit Single Book Metadata & Tags -->
+  <!-- Modal 4: Edit Single Book Metadata & Tags -->
   <div id="modal-edit-book" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="编辑书目与标签">
     <div class="modal-card">
       <div class="modal-header">
@@ -514,7 +611,10 @@
           <div id="edit-book-tags-picker" class="tag-capsule-wrap"></div>
         </div>
         <div class="modal-footer">
-          <span id="edit-book-filepath" class="muted-text filepath-hint"></span>
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <button type="button" id="btn-edit-open-exclude" class="btn btn-danger-outline btn-sm">排除文件/目录...</button>
+            <span id="edit-book-filepath" class="muted-text filepath-hint"></span>
+          </div>
           <div class="modal-footer-btns">
             <button type="button" class="btn btn-surface" data-close-modal="modal-edit-book">取消</button>
             <button type="submit" class="btn btn-primary">保存修改</button>
@@ -524,7 +624,7 @@
     </div>
   </div>
 
-  <!-- Modal 3: Batch Tags -->
+  <!-- Modal 5: Batch Tags -->
   <div id="modal-batch-tags" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="批量打标签">
     <div class="modal-card">
       <div class="modal-header">

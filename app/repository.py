@@ -1,7 +1,8 @@
-"""Repository layer for case-normalized tags, multi-dimensional filtering, progress, and bookmarks."""
+"""Repository layer for case-normalized tags, exclusion rules, multi-dimensional filtering, progress, and bookmarks."""
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from app.db import (
     parse_tag_category,
     utc_now_iso,
 )
+from app.exclusions import ExclusionMatcher, normalize_exclude_pattern
 from app.parser import SUPPORTED_EXTENSIONS
 
 
@@ -23,7 +25,9 @@ class BookRepository:
 
     def count_books(self) -> int:
         with self.db.session() as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM books WHERE is_missing = 0").fetchone()
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM books WHERE is_missing = 0 AND is_excluded = 0"
+            ).fetchone()
             return int(row["cnt"]) if row else 0
 
     def get_library_stats(self) -> dict[str, Any]:
@@ -31,18 +35,19 @@ class BookRepository:
             row = conn.execute(
                 """
                 SELECT
-                    SUM(CASE WHEN is_missing = 0 THEN 1 ELSE 0 END) AS total,
-                    SUM(CASE WHEN is_missing = 0 AND organized = 1 THEN 1 ELSE 0 END) AS organized,
-                    SUM(CASE WHEN is_missing = 0 AND organized = 0 THEN 1 ELSE 0 END) AS unorganized,
-                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'unread' THEN 1 ELSE 0 END) AS unread,
-                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'reading' THEN 1 ELSE 0 END) AS reading,
-                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'finished' THEN 1 ELSE 0 END) AS finished,
-                    SUM(CASE WHEN is_missing = 0 AND reading_status = 'dropped' THEN 1 ELSE 0 END) AS dropped,
-                    SUM(CASE WHEN is_missing = 0 AND is_favorite = 1 THEN 1 ELSE 0 END) AS favorites,
-                    SUM(CASE WHEN is_missing = 0 AND ext = '.txt' THEN 1 ELSE 0 END) AS txt_count,
-                    SUM(CASE WHEN is_missing = 0 AND ext = '.docx' THEN 1 ELSE 0 END) AS docx_count,
-                    SUM(CASE WHEN is_missing = 0 AND ext = '.doc' THEN 1 ELSE 0 END) AS doc_count,
-                    SUM(CASE WHEN is_missing = 1 THEN 1 ELSE 0 END) AS missing
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 THEN 1 ELSE 0 END) AS total,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND organized = 1 THEN 1 ELSE 0 END) AS organized,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND organized = 0 THEN 1 ELSE 0 END) AS unorganized,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'unread' THEN 1 ELSE 0 END) AS unread,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'reading' THEN 1 ELSE 0 END) AS reading,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'finished' THEN 1 ELSE 0 END) AS finished,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'dropped' THEN 1 ELSE 0 END) AS dropped,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND is_favorite = 1 THEN 1 ELSE 0 END) AS favorites,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND ext = '.txt' THEN 1 ELSE 0 END) AS txt_count,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND ext = '.docx' THEN 1 ELSE 0 END) AS docx_count,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND ext = '.doc' THEN 1 ELSE 0 END) AS doc_count,
+                    SUM(CASE WHEN is_missing = 1 AND is_excluded = 0 THEN 1 ELSE 0 END) AS missing,
+                    SUM(CASE WHEN is_excluded = 1 THEN 1 ELSE 0 END) AS excluded
                 FROM books
                 """
             ).fetchone()
@@ -52,11 +57,15 @@ class BookRepository:
                 SELECT COUNT(*) AS cnt
                 FROM books b
                 WHERE b.is_missing = 0
+                  AND b.is_excluded = 0
                   AND NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)
                 """
             ).fetchone()
 
             tag_row = conn.execute("SELECT COUNT(*) AS cnt FROM tags").fetchone()
+            excl_rule_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM exclude_rules WHERE enabled = 1"
+            ).fetchone()
 
         return {
             "total": int(row["total"] or 0),
@@ -71,8 +80,10 @@ class BookRepository:
             "docx_count": int(row["docx_count"] or 0),
             "doc_count": int(row["doc_count"] or 0),
             "missing": int(row["missing"] or 0),
+            "excluded": int(row["excluded"] or 0),
             "untagged": int(untagged_row["cnt"] or 0),
             "tag_count": int(tag_row["cnt"] or 0),
+            "exclude_rule_count": int(excl_rule_row["cnt"] or 0),
         }
 
     def purge_missing_books(self, cache_dir: Path | None = None) -> int:
@@ -82,15 +93,279 @@ class BookRepository:
             cur = conn.execute("DELETE FROM books WHERE is_missing = 1")
             removed = cur.rowcount
 
-        if cache_dir is not None and ids:
-            for bid in ids:
-                cached_file = cache_dir / f"book_{bid}.content.txt"
-                if cached_file.exists():
-                    try:
-                        cached_file.unlink()
-                    except OSError:
-                        pass
+        self._remove_cached_files(cache_dir, ids)
         return removed
+
+    @staticmethod
+    def _remove_cached_files(cache_dir: Path | None, book_ids: list[int]) -> None:
+        if cache_dir is None or not book_ids:
+            return
+        for bid in book_ids:
+            cached_file = cache_dir / f"book_{bid}.content.txt"
+            if cached_file.exists():
+                try:
+                    cached_file.unlink()
+                except OSError:
+                    pass
+
+    # --- Selective Folder / File Exclusion Rules ---
+
+    def list_exclude_rules(self) -> dict[str, Any]:
+        with self.db.session() as conn:
+            rule_rows = conn.execute(
+                "SELECT id, pattern, rule_type, note, enabled, created_at FROM exclude_rules ORDER BY id DESC"
+            ).fetchall()
+            book_rows = conn.execute("SELECT id, rel_path, is_excluded FROM books").fetchall()
+
+        all_paths = [r["rel_path"] for r in book_rows]
+        excluded_book_count = sum(1 for r in book_rows if int(r["is_excluded"] or 0) == 1)
+
+        items: list[dict[str, Any]] = []
+        for r in rule_rows:
+            d = dict(r)
+            d["enabled"] = bool(d["enabled"])
+            single_matcher = ExclusionMatcher([{**d, "enabled": True}])
+            d["matched_count"] = sum(1 for rp in all_paths if single_matcher.is_file_excluded(rp))
+            items.append(d)
+
+        return {
+            "items": items,
+            "excluded_book_count": excluded_book_count,
+        }
+
+    def create_exclude_rule(
+        self,
+        *,
+        pattern: str,
+        rule_type: str = "auto",
+        note: str = "",
+        apply_now: bool = True,
+        purge: bool = False,
+        cache_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        norm_pattern, resolved_type = normalize_exclude_pattern(pattern, rule_type=rule_type)
+        clean_note = note.strip()[:120]
+        now = utc_now_iso()
+
+        with self.db.session() as conn:
+            existing = conn.execute(
+                "SELECT * FROM exclude_rules WHERE LOWER(pattern) = LOWER(?) LIMIT 1",
+                (norm_pattern,),
+            ).fetchone()
+            if existing is not None:
+                rule_id = int(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE exclude_rules
+                    SET pattern = ?, rule_type = ?, note = CASE WHEN ? != '' THEN ? ELSE note END, enabled = 1
+                    WHERE id = ?
+                    """,
+                    (norm_pattern, resolved_type, clean_note, clean_note, rule_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO exclude_rules (pattern, rule_type, note, enabled, created_at)
+                    VALUES (?, ?, ?, 1, ?)
+                    """,
+                    (norm_pattern, resolved_type, clean_note, now),
+                )
+                rule_id = int(cur.lastrowid)
+
+            row = conn.execute("SELECT * FROM exclude_rules WHERE id = ?", (rule_id,)).fetchone()
+            rule_dict = dict(row)
+            rule_dict["enabled"] = bool(rule_dict["enabled"])
+
+        apply_summary = None
+        if apply_now or purge:
+            apply_summary = self.apply_exclude_rules(purge=purge, cache_dir=cache_dir)
+
+        return {"rule": rule_dict, "applied": apply_summary}
+
+    def update_exclude_rule(
+        self,
+        rule_id: int,
+        *,
+        pattern: str | None = None,
+        rule_type: str | None = None,
+        note: str | None = None,
+        enabled: bool | None = None,
+        apply_now: bool = True,
+        cache_dir: Path | None = None,
+    ) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            existing = conn.execute("SELECT * FROM exclude_rules WHERE id = ?", (rule_id,)).fetchone()
+            if existing is None:
+                return None
+
+            next_pattern = existing["pattern"]
+            next_type = existing["rule_type"]
+            if pattern is not None:
+                next_pattern, next_type = normalize_exclude_pattern(
+                    pattern,
+                    rule_type=rule_type or existing["rule_type"] or "auto",
+                )
+                dup = conn.execute(
+                    "SELECT id FROM exclude_rules WHERE LOWER(pattern) = LOWER(?) AND id != ?",
+                    (next_pattern, rule_id),
+                ).fetchone()
+                if dup is not None:
+                    raise ValueError(f"已存在相同的排除规则：{next_pattern}")
+            elif rule_type is not None:
+                next_pattern, next_type = normalize_exclude_pattern(existing["pattern"], rule_type=rule_type)
+
+            next_note = note.strip()[:120] if note is not None else existing["note"]
+            next_enabled = (1 if enabled else 0) if enabled is not None else int(existing["enabled"])
+
+            conn.execute(
+                """
+                UPDATE exclude_rules
+                SET pattern = ?, rule_type = ?, note = ?, enabled = ?
+                WHERE id = ?
+                """,
+                (next_pattern, next_type, next_note, next_enabled, rule_id),
+            )
+            row = conn.execute("SELECT * FROM exclude_rules WHERE id = ?", (rule_id,)).fetchone()
+            rule_dict = dict(row)
+            rule_dict["enabled"] = bool(rule_dict["enabled"])
+
+        apply_summary = self.apply_exclude_rules(purge=False, cache_dir=cache_dir) if apply_now else None
+        return {"rule": rule_dict, "applied": apply_summary}
+
+    def delete_exclude_rule(
+        self,
+        rule_id: int,
+        *,
+        apply_now: bool = True,
+        cache_dir: Path | None = None,
+    ) -> dict[str, Any] | None:
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM exclude_rules WHERE id = ?", (rule_id,))
+            if cur.rowcount == 0:
+                return None
+
+        apply_summary = self.apply_exclude_rules(purge=False, cache_dir=cache_dir) if apply_now else None
+        return {"deleted": True, "applied": apply_summary}
+
+    def apply_exclude_rules(
+        self,
+        *,
+        purge: bool = False,
+        cache_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Apply enabled exclusion rules to indexed SQLite records without touching disk source files."""
+        now = utc_now_iso()
+        newly_hidden = 0
+        restored = 0
+        purged_ids: list[int] = []
+
+        with self.db.session() as conn:
+            active_rules = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, pattern, rule_type, enabled FROM exclude_rules WHERE enabled = 1"
+                ).fetchall()
+            ]
+            matcher = ExclusionMatcher(active_rules)
+
+            books = conn.execute("SELECT id, rel_path, is_excluded FROM books").fetchall()
+            for b in books:
+                bid = int(b["id"])
+                currently_excluded = int(b["is_excluded"] or 0) == 1
+                should_exclude = matcher.is_file_excluded(b["rel_path"])
+
+                if should_exclude:
+                    if purge:
+                        purged_ids.append(bid)
+                    elif not currently_excluded:
+                        conn.execute(
+                            "UPDATE books SET is_excluded = 1, updated_at = ? WHERE id = ?",
+                            (now, bid),
+                        )
+                        newly_hidden += 1
+                elif currently_excluded:
+                    conn.execute(
+                        "UPDATE books SET is_excluded = 0, updated_at = ? WHERE id = ?",
+                        (now, bid),
+                    )
+                    restored += 1
+
+            if purge and purged_ids:
+                placeholders = ",".join("?" for _ in purged_ids)
+                conn.execute(f"DELETE FROM books WHERE id IN ({placeholders})", purged_ids)
+
+            remaining_excluded = int(
+                conn.execute("SELECT COUNT(*) AS cnt FROM books WHERE is_excluded = 1").fetchone()["cnt"] or 0
+            )
+
+        if purged_ids:
+            self._remove_cached_files(cache_dir, purged_ids)
+
+        return {
+            "newly_hidden": newly_hidden,
+            "restored": restored,
+            "purged": len(purged_ids),
+            "total_excluded": remaining_excluded,
+        }
+
+    def list_library_folders(self, novels_dir: Path, max_items: int = 60) -> list[dict[str, Any]]:
+        """Discover 1-2 level subfolders under novels_dir for convenient one-click folder exclusion."""
+        if not novels_dir.exists():
+            return []
+
+        with self.db.session() as conn:
+            active_rules = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, pattern, rule_type, enabled FROM exclude_rules WHERE enabled = 1"
+                ).fetchall()
+            ]
+        matcher = ExclusionMatcher(active_rules)
+
+        root = novels_dir.resolve()
+        folders: list[dict[str, Any]] = []
+
+        try:
+            top_entries = sorted(os.scandir(root), key=lambda e: e.name.casefold())
+        except OSError:
+            return []
+
+        for entry in top_entries:
+            if not entry.is_dir(follow_symlinks=False) or entry.name.startswith("."):
+                continue
+            rel1 = entry.name
+            folders.append(
+                {
+                    "path": f"{rel1}/",
+                    "depth": 1,
+                    "excluded": matcher.is_dir_excluded(rel1),
+                }
+            )
+            if len(folders) >= max_items:
+                break
+            try:
+                sub_entries = sorted(os.scandir(entry.path), key=lambda e: e.name.casefold())
+            except OSError:
+                continue
+            for sub in sub_entries:
+                if not sub.is_dir(follow_symlinks=False) or sub.name.startswith("."):
+                    continue
+                rel2 = f"{rel1}/{sub.name}"
+                folders.append(
+                    {
+                        "path": f"{rel2}/",
+                        "depth": 2,
+                        "excluded": matcher.is_dir_excluded(rel2),
+                    }
+                )
+                if len(folders) >= max_items:
+                    break
+            if len(folders) >= max_items:
+                break
+
+        return folders
+
+    # --- Tags & Bookshelf Queries ---
 
     def list_tags(self, q: str = "", simplified: bool = False, opencc_mode: str = "tw2sp") -> list[dict[str, Any]]:
         q_norm = canonical_tag_key(q)
@@ -112,7 +387,7 @@ class BookRepository:
                     t.use_count,
                     t.last_used_at,
                     t.created_at,
-                    COUNT(CASE WHEN b.is_missing = 0 THEN bt.book_id END) AS book_count
+                    COUNT(CASE WHEN b.is_missing = 0 AND b.is_excluded = 0 THEN bt.book_id END) AS book_count
                 FROM tags t
                 LEFT JOIN book_tags bt ON bt.tag_id = t.id
                 LEFT JOIN books b ON b.id = bt.book_id
@@ -164,12 +439,10 @@ class BookRepository:
         return dict(created)
 
     def create_or_get_tag(self, name: str, color: str = "") -> dict[str, Any]:
-        """Case-insensitively match existing tag or create a new one if absent."""
         with self.db.session() as conn:
             return self._get_or_create_tag_in_conn(conn, name=name, color=color)
 
     def update_tag(self, tag_id: int, name: str | None = None, color: str | None = None) -> dict[str, Any] | None:
-        """Rename or recolor a tag; if renamed to a case-equivalent existing tag, merge associations cleanly."""
         with self.db.session() as conn:
             existing = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
             if not existing:
@@ -192,7 +465,6 @@ class BookRepository:
             ).fetchone()
 
             if conflict is not None:
-                # Merge current tag into the case-equivalent target tag so no duplicate or lost associations occur
                 target_id = int(conflict["id"])
                 conn.execute(
                     """
@@ -211,7 +483,6 @@ class BookRepository:
                 merged_row = conn.execute("SELECT * FROM tags WHERE id = ?", (target_id,)).fetchone()
                 return dict(merged_row)
 
-            # Same tag (including pure case-display change like 'scifi' -> 'SciFi') or brand new name
             conn.execute(
                 """
                 UPDATE tags
@@ -240,7 +511,6 @@ class BookRepository:
             if row:
                 resolved.append(int(row["id"]))
             else:
-                # Unknown tag name in an AND include filter cannot match any book
                 resolved.append(-1)
         return resolved
 
@@ -259,6 +529,7 @@ class BookRepository:
         include_tag_names: list[str] | None = None,
         exclude_tag_names: list[str] | None = None,
         include_missing: bool = False,
+        include_excluded: bool = False,
         sort: str = "recent_read",
         page: int = 1,
         page_size: int = 48,
@@ -271,6 +542,9 @@ class BookRepository:
 
             if not include_missing:
                 conditions.append("b.is_missing = 0")
+
+            if not include_excluded:
+                conditions.append("b.is_excluded = 0")
 
             if organized == "true":
                 conditions.append("b.organized = 1")
@@ -501,6 +775,9 @@ class BookRepository:
         title = d["title"]
         author = d["author"]
         prog_chapter_title = d.get("progress_chapter_title") or ""
+        rel_path = d["rel_path"]
+        parent_posix = Path(rel_path).parent.as_posix()
+        folder_rel = "" if parent_posix == "." else f"{parent_posix}/"
 
         progress = None
         if d.get("progress_updated_at") is not None:
@@ -515,7 +792,8 @@ class BookRepository:
 
         return {
             "id": int(d["id"]),
-            "rel_path": d["rel_path"],
+            "rel_path": rel_path,
+            "folder_rel": folder_rel,
             "filename": d["filename"],
             "ext": d["ext"],
             "title": title,
@@ -529,6 +807,7 @@ class BookRepository:
             "rating": int(d["rating"]),
             "is_favorite": bool(d["is_favorite"]),
             "is_missing": bool(d["is_missing"]),
+            "is_excluded": bool(d.get("is_excluded", 0)),
             "bookmark_count": int(d.get("bookmark_count") or 0),
             "created_at": d["created_at"],
             "updated_at": d["updated_at"],
