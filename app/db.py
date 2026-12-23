@@ -12,7 +12,7 @@ from typing import Any, Iterator
 from app.converter import normalize_search_text
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 VALID_READING_STATUSES = {"unread", "reading", "finished", "dropped"}
 _SPACE_RE = re.compile(r"\s+")
 
@@ -72,7 +72,7 @@ class Database:
             conn.close()
 
     def init_schema(self) -> None:
-        """Create or upgrade schema non-destructively and consolidate any legacy case-duplicate tags."""
+        """Create or upgrade schema non-destructively, migrate columns, and consolidate case-duplicate tags."""
         with self.session() as conn:
             conn.executescript(
                 """
@@ -98,18 +98,11 @@ class Database:
                     rating INTEGER NOT NULL DEFAULT 0,
                     is_favorite INTEGER NOT NULL DEFAULT 0,
                     is_missing INTEGER NOT NULL DEFAULT 0,
+                    is_excluded INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     last_read_at TEXT
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_books_content_hash ON books(content_hash);
-                CREATE INDEX IF NOT EXISTS idx_books_organized ON books(organized);
-                CREATE INDEX IF NOT EXISTS idx_books_reading_status ON books(reading_status);
-                CREATE INDEX IF NOT EXISTS idx_books_ext ON books(ext);
-                CREATE INDEX IF NOT EXISTS idx_books_is_missing ON books(is_missing);
-                CREATE INDEX IF NOT EXISTS idx_books_last_read_at ON books(last_read_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_books_filter_combo ON books(is_missing, organized, reading_status, ext);
 
                 CREATE TABLE IF NOT EXISTS tags (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,8 +162,39 @@ class Database:
                     chapters_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS exclude_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pattern TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    rule_type TEXT NOT NULL DEFAULT 'auto',
+                    note TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_exclude_rules_enabled ON exclude_rules(enabled);
                 """
             )
+
+            # Non-destructive column migration for pre-v0.4.0 databases
+            book_cols = {row["name"] for row in conn.execute("PRAGMA table_info(books)").fetchall()}
+            if "is_excluded" not in book_cols:
+                conn.execute("ALTER TABLE books ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0;")
+
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_books_content_hash ON books(content_hash);
+                CREATE INDEX IF NOT EXISTS idx_books_organized ON books(organized);
+                CREATE INDEX IF NOT EXISTS idx_books_reading_status ON books(reading_status);
+                CREATE INDEX IF NOT EXISTS idx_books_ext ON books(ext);
+                CREATE INDEX IF NOT EXISTS idx_books_is_missing ON books(is_missing);
+                CREATE INDEX IF NOT EXISTS idx_books_is_excluded ON books(is_excluded);
+                CREATE INDEX IF NOT EXISTS idx_books_last_read_at ON books(last_read_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_books_active_filter
+                    ON books(is_missing, is_excluded, organized, reading_status, ext);
+                """
+            )
+
             self._consolidate_case_duplicate_tags(conn)
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_norm ON tags(name_norm);")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")

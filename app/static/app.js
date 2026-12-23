@@ -1,11 +1,11 @@
 /* =========================================================
-   novel_reader v0.3.0 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.4.0 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
   "use strict";
 
-  const STORAGE_KEY = "novel_reader_prefs_v3";
+  const STORAGE_KEY = "novel_reader_prefs_v4";
 
   const READER_THEME_META_COLORS = {
     white: "#FFFFFF",
@@ -30,6 +30,13 @@
     dropped: "弃读",
   };
 
+  const RULE_TYPE_LABELS = {
+    folder: "目录剪枝",
+    file: "指定文件",
+    glob: "通配规则",
+    auto: "路径前缀",
+  };
+
   const DEFAULT_PREFS = {
     theme: "parchment",
     dimmer: 0,
@@ -49,6 +56,7 @@
     try {
       const raw =
         localStorage.getItem(STORAGE_KEY) ||
+        localStorage.getItem("novel_reader_prefs_v3") ||
         localStorage.getItem("novel_reader_prefs_v2") ||
         localStorage.getItem("novel_reader_prefs_v1");
       if (!raw) return { ...DEFAULT_PREFS };
@@ -71,6 +79,10 @@
     stats: null,
     tags: [],
     books: [],
+    excludeRules: [],
+    excludedBookCount: 0,
+    libraryFolders: [],
+    quickExcludeBook: null,
     totalBooks: 0,
     page: 1,
     pageSize: 36,
@@ -139,7 +151,7 @@
       .replace(/'/g, "&#39;");
   }
 
-  function showToast(message, durationMs = 2200) {
+  function showToast(message, durationMs = 2300) {
     const container = $("toast-container");
     const el = document.createElement("div");
     el.className = "toast";
@@ -174,7 +186,6 @@
   function applyVisualPrefs() {
     const p = state.prefs;
 
-    // Eye-care theme applies strictly to #reader-view so #bookshelf-view stays crisp white/slate
     const readerView = $("reader-view");
     readerView.setAttribute("data-reader-theme", p.theme);
 
@@ -198,9 +209,8 @@
     rootStyle.setProperty("--reader-indent", p.firstLineIndent ? "2em" : "0");
     rootStyle.setProperty("--reader-font-family", FONT_STACKS[p.fontFamily] || FONT_STACKS.sans);
 
-    const simpLabel = isSimplifiedActive() ? "简体" : "原文";
-    $("label-global-simplified").textContent = simpLabel;
-    $("btn-callout-simplified").textContent = simpLabel;
+    $("label-global-simplified").textContent = isSimplifiedActive() ? "简体" : "原文";
+    $("btn-callout-simplified").textContent = isSimplifiedActive() ? "简/原: 简体" : "简/原: 原文";
     $("btn-callout-simplified").classList.toggle("active", isSimplifiedActive());
 
     $("label-view-mode").textContent = p.bookshelfView === "grid" ? "列表" : "卡片";
@@ -261,6 +271,9 @@
     $("stat-doc").textContent = stats.doc_count ?? 0;
     $("stat-favorites").textContent = stats.favorites;
     $("stat-untagged").textContent = stats.untagged;
+
+    const ruleCount = stats.exclude_rule_count ?? 0;
+    $("label-exclusions-btn").textContent = ruleCount > 0 ? `排除规则 (${ruleCount})` : "排除规则";
   }
 
   async function loadStats() {
@@ -279,7 +292,7 @@
   async function triggerLibraryScan(force = false) {
     if (
       force &&
-      !window.confirm("强制重扫将重新校验全部文件指纹并刷新章节解析缓存（已有的标签、已整理/已读标记、书签与阅读进度均完整保留）。确定继续吗？")
+      !window.confirm("强制重扫将重新校验未排除文件的指纹并刷新解析缓存（已有的标签、已整理/已读标记、书签、阅读进度与排除规则均完整保留）。确定继续吗？")
     ) {
       return;
     }
@@ -322,7 +335,7 @@
       const modeLabel = scanStatus.mode === "force" ? "强制全量重扫" : "增量扫描";
       const pct = Math.round(scanStatus.percent || 0);
       titleEl.textContent = `${modeLabel}进行中 (${scanStatus.processed_files || 0} / ${scanStatus.total_files || 0} · ${pct}%)`;
-      detailEl.textContent = scanStatus.current_file ? `当前：${scanStatus.current_file}` : "正在检索目录...";
+      detailEl.textContent = scanStatus.current_file ? `当前：${scanStatus.current_file}` : "正在扫描并剪枝排除目录...";
       fillEl.style.width = `${pct}%`;
       return;
     }
@@ -346,8 +359,13 @@
       banner.classList.remove("hidden");
       dismissBtn.classList.remove("hidden");
       const modeText = r.mode === "force" ? "强制重扫完成" : "增量扫描完成";
+      const pruneParts = [];
+      if (r.pruned_dirs > 0) pruneParts.push(`剪枝目录 ${r.pruned_dirs}`);
+      if (r.skipped_excluded_files > 0) pruneParts.push(`排除文件 ${r.skipped_excluded_files}`);
+      const pruneSuffix = pruneParts.length ? ` · ${pruneParts.join(" / ")}` : "";
+
       titleEl.textContent = `${modeText}（耗时 ${r.duration_ms ?? 0} ms）`;
-      detailEl.textContent = `书库共 ${r.total_on_disk} 册 · 新增 ${r.added} · 改名/移动保留 ${r.relinked} · 变更更新 ${r.updated} · 未改动跳过 ${r.unchanged}`;
+      detailEl.textContent = `有效书目 ${r.total_on_disk} 册 · 新增 ${r.added} · 改名/移动保留 ${r.relinked} · 变更更新 ${r.updated} · 未变跳过 ${r.unchanged}${pruneSuffix}`;
       fillEl.style.width = "100%";
     }
   }
@@ -491,6 +509,7 @@
         const orgClass = book.organized ? "organized-switch-btn is-organized" : "organized-switch-btn";
         const orgText = book.organized ? "✓ 已整理" : "待整理";
 
+        const folderHint = book.folder_rel ? `<span title="所在子目录">${escapeHtml(book.folder_rel)}</span> · ` : "";
         const authorPart = book.display_author ? `<span>${escapeHtml(book.display_author)}</span> · ` : "";
         const chapPart = book.chapter_count > 0 ? ` · ${book.chapter_count} 章` : "";
         const bmPart = book.bookmark_count > 0 ? ` · 书签 ${book.bookmark_count}` : "";
@@ -521,7 +540,7 @@
                 </button>
                 <div class="book-meta-line">
                   <span class="ext-badge">${escapeHtml(book.ext.replace(".", ""))}</span>
-                  <span>${authorPart}${formatBytes(book.file_size)}${chapPart}${bmPart}${ratingPart}</span>
+                  <span>${folderHint}${authorPart}${formatBytes(book.file_size)}${chapPart}${bmPart}${ratingPart}</span>
                 </div>
               </div>
             </div>
@@ -547,10 +566,13 @@
 
             <div class="book-quick-icons">
               <button type="button" class="icon-btn ${book.is_favorite ? "fav-active" : ""}" data-toggle-fav="${book.id}" title="收藏">
-                ${book.is_favorite ? "★ 已收藏" : "☆ 收藏"}
+                ${book.is_favorite ? "★ 收藏" : "☆ 收藏"}
               </button>
               <button type="button" class="icon-btn" data-edit-book="${book.id}" title="编辑书名作者与标签">
-                编辑 / 打标
+                编辑
+              </button>
+              <button type="button" class="icon-btn" data-quick-exclude="${book.id}" title="排除此文件或所在文件夹">
+                排除
               </button>
             </div>
           </div>
@@ -648,7 +670,142 @@
   }
 
   // =========================================================
-  // Modals: Tag Manager, Edit Book, Batch Tags
+  // Exclusion Rules Management & Bookshelf Quick Exclude
+  // =========================================================
+  async function loadExclusionsModalData() {
+    try {
+      const [exclData, foldersData] = await Promise.all([
+        apiRequest("/api/exclusions"),
+        apiRequest("/api/library/folders"),
+      ]);
+      state.excludeRules = exclData.items || [];
+      state.excludedBookCount = exclData.excluded_book_count || 0;
+      state.libraryFolders = foldersData.items || [];
+      renderExclusionsModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function renderExclusionsModal() {
+    $("exclusion-summary-text").textContent = `当前已隐藏命中记录 ${state.excludedBookCount} 册`;
+
+    // Folder quick-pick chips
+    const folderBlock = $("exclusion-folders-block");
+    const folderWrap = $("exclusion-folders-list");
+    if (state.libraryFolders.length > 0) {
+      folderBlock.classList.remove("hidden");
+      folderWrap.innerHTML = state.libraryFolders
+        .map((f) => {
+          const cls = f.excluded ? "tag-chip state-exclude" : "tag-chip";
+          const sym = f.excluded ? "已排除 " : "+ ";
+          return `<button type="button" class="${cls}" data-pick-exclude-folder="${escapeHtml(f.path)}" ${
+            f.excluded ? "disabled" : ""
+          }>${sym}${escapeHtml(f.path)}</button>`;
+        })
+        .join("");
+    } else {
+      folderBlock.classList.add("hidden");
+    }
+
+    // Rules list
+    const listEl = $("exclusion-rules-list");
+    if (!state.excludeRules.length) {
+      listEl.innerHTML =
+        '<p class="muted-text">当前尚未配置自定义排除规则（系统默认自动跳过隐藏点目录与 ~$ 临时锁文件）。</p>';
+      return;
+    }
+
+    listEl.innerHTML = state.excludeRules
+      .map((r) => {
+        const typeLabel = RULE_TYPE_LABELS[r.rule_type] || "规则";
+        const noteHtml = r.note ? `<span class="muted-text"> · ${escapeHtml(r.note)}</span>` : "";
+        const matchText = r.matched_count > 0 ? ` · 命中索引 ${r.matched_count} 册` : "";
+        return `
+        <div class="tag-manager-item ${r.enabled ? "" : "rule-disabled"}">
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <code class="rule-pattern-code">${escapeHtml(r.pattern)}</code>
+              <span class="rule-type-badge">${typeLabel}</span>
+            </div>
+            <div class="muted-text" style="margin-top:2px;">
+              ${r.enabled ? "启用中（扫描自动跳过）" : "已停用"}${matchText}${noteHtml}
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button type="button" class="btn btn-sm btn-surface" data-toggle-exclude-rule="${r.id}" data-rule-enabled="${r.enabled}">
+              ${r.enabled ? "停用" : "启用"}
+            </button>
+            <button type="button" class="btn btn-sm btn-danger-outline" data-delete-exclude-rule="${r.id}">
+              删除
+            </button>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function openQuickExcludeModal(bookId) {
+    const book = state.books.find((b) => b.id === bookId);
+    if (!book) return;
+    state.quickExcludeBook = book;
+
+    $("qe-book-title").textContent = book.display_title || book.title;
+    $("qe-book-path").textContent = `相对路径：${book.rel_path}`;
+    $("qe-file-pattern").textContent = book.rel_path;
+
+    const folderBtn = $("btn-qe-folder");
+    if (book.folder_rel) {
+      folderBtn.disabled = false;
+      $("qe-folder-pattern").textContent = `${book.folder_rel}（跳过该目录及子目录下全部文件）`;
+    } else {
+      folderBtn.disabled = true;
+      $("qe-folder-pattern").textContent = "该文件直接位于书库根目录，不可排除整个根目录";
+    }
+
+    $("checkbox-qe-purge").checked = false;
+    openModal("modal-quick-exclude");
+  }
+
+  async function submitQuickExclude(kind) {
+    const book = state.quickExcludeBook;
+    if (!book) return;
+
+    const isFolder = kind === "folder";
+    if (isFolder && !book.folder_rel) return;
+
+    const pattern = isFolder ? book.folder_rel : book.rel_path;
+    const ruleType = isFolder ? "folder" : "file";
+    const purge = $("checkbox-qe-purge").checked;
+
+    try {
+      const res = await apiRequest("/api/exclusions", {
+        method: "POST",
+        body: {
+          pattern,
+          rule_type: ruleType,
+          note: isFolder ? "书架快捷排除目录" : "书架快捷排除单文件",
+          apply_now: true,
+          purge,
+        },
+      });
+      closeModal("modal-quick-exclude");
+      closeModal("modal-edit-book");
+      applyStatsToDom(res.stats);
+      await Promise.all([loadTags(), loadBooks()]);
+
+      const countAffected = purge
+        ? res.applied?.purged ?? 0
+        : res.applied?.newly_hidden ?? 0;
+      const actionVerb = purge ? "已从索引库清理" : "已从书架隐藏";
+      showToast(`已排除「${res.rule.pattern}」，${actionVerb} ${countAffected} 册（源文件未改动）`, 3000);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  // =========================================================
+  // Other Modals: Tag Manager, Edit Book, Batch Tags
   // =========================================================
   function openModal(id) {
     $(id).classList.remove("hidden");
@@ -675,7 +832,7 @@
           </div>
           <div style="display:flex;gap:6px;">
             <button type="button" class="btn btn-sm btn-surface" data-rename-tag="${t.id}" data-tag-name="${escapeHtml(t.name)}">改名/合并</button>
-            <button type="button" class="btn btn-sm btn-surface" style="color:var(--ui-danger)" data-delete-tag="${t.id}">删除</button>
+            <button type="button" class="btn btn-sm btn-danger-outline" data-delete-tag="${t.id}">删除</button>
           </div>
         </div>`
       )
@@ -764,7 +921,6 @@
       state.reader.menuOpen = false;
       state.reader.activePanel = null;
 
-      // Push single internal history entry so mobile OS edge-back returns to Bookshelf instead of exiting app
       if (!window.history.state || window.history.state.novelReaderView !== "reader") {
         window.history.pushState({ novelReaderView: "reader", bookId }, "", "#reader");
       }
@@ -796,7 +952,6 @@
     $("reader-view").classList.add("hidden");
     $("bookshelf-view").classList.remove("hidden");
 
-    // Strictly switch in-app to main bookshelf without triggering browser history.back() out of the app!
     const cleanUrl = window.location.pathname + window.location.search;
     window.history.replaceState({ novelReaderView: "bookshelf" }, "", cleanUrl);
 
@@ -888,20 +1043,17 @@
       .map((p, idx) => `<p data-p-idx="${idx}">${escapeHtml(p)}</p>`)
       .join("");
 
-    // Scroll DOM
     $("scroll-book-title").textContent = bookTitle;
     $("scroll-chapter-title").textContent = chData.title;
     $("scroll-paragraphs").innerHTML = paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>';
     $("btn-scroll-prev-chapter").disabled = chData.index <= 0;
     $("btn-scroll-next-chapter").disabled = chData.index >= chData.chapter_count - 1;
 
-    // Paginated DOM
     $("paged-top-caption").textContent = `${bookTitle} · ${chData.title}`;
     $("paged-columns").innerHTML =
       `<h2 class="paged-chapter-title">${escapeHtml(chData.title)}</h2>` +
       (paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>');
 
-    // Callout Headers
     $("callout-book-title").textContent = bookTitle;
     $("callout-chapter-title").textContent = chData.title;
     $("strip-chapter-name").textContent = chData.title;
@@ -1054,7 +1206,6 @@
       );
     }
 
-    // Scroll mode: check if bookmark's ratio or anchor paragraph is at the current scroll position
     const scroller = $("reader-scroll-container");
     const maxScroll = scroller.scrollHeight - scroller.clientHeight;
     if (maxScroll <= 24) {
@@ -1106,7 +1257,6 @@
 
     const existing = findBookmarkAtCurrentPosition();
     if (existing) {
-      // If user explicitly entered a new note in the bookmark panel form, update note; otherwise DELETE bookmark!
       if (optionalNote !== null && optionalNote.trim().length > 0 && optionalNote.trim() !== (existing.note || "")) {
         try {
           await apiRequest(`/api/books/${state.reader.book.id}/bookmarks/${existing.id}`, {
@@ -1444,7 +1594,6 @@
   // Event Listeners Binding
   // =========================================================
   function bindEvents() {
-    // Intercept browser/mobile OS Back gesture ONLY while inside Reader so it returns to main Bookshelf instead of exiting app
     window.addEventListener("popstate", () => {
       if (state.reader.active) {
         flushReadingProgressNow();
@@ -1460,7 +1609,7 @@
     const toggleSimplifiedQuick = () => {
       const next = isSimplifiedActive() ? "raw" : state.prefs.lastSimplifiedMode || "tw2sp";
       switchSimplifiedProfile(next);
-      showToast(next === "raw" ? "已切换为「原文」显示" : "已开启「离线繁转简」");
+      showToast(next === "raw" ? "已切换为「原文」显示" : "已开启「离线繁体转简体」");
     };
     $("btn-global-simplified").addEventListener("click", toggleSimplifiedQuick);
     $("btn-callout-simplified").addEventListener("click", toggleSimplifiedQuick);
@@ -1557,7 +1706,6 @@
       loadBooks();
     });
 
-    // Multi-Tag AND / NOT Tri-state Click
     $("tag-filter-list").addEventListener("click", (e) => {
       const chip = e.target.closest("[data-filter-tag-id]");
       if (!chip) return;
@@ -1628,6 +1776,12 @@
       const editBtn = e.target.closest("[data-edit-book]");
       if (editBtn) {
         openEditBookModal(Number(editBtn.dataset.editBook));
+        return;
+      }
+
+      const exclBtn = e.target.closest("[data-quick-exclude]");
+      if (exclBtn) {
+        openQuickExcludeModal(Number(exclBtn.dataset.quickExclude));
         return;
       }
 
@@ -1792,6 +1946,141 @@
       });
     });
 
+    // =========================================================
+    // Exclusion Rules Modal & Quick Exclude Modal Listeners
+    // =========================================================
+    $("btn-open-exclusions").addEventListener("click", async () => {
+      openModal("modal-exclusions");
+      await loadExclusionsModalData();
+    });
+
+    document.querySelectorAll(".chip-exclude-tpl").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const input = $("input-exclude-pattern");
+        input.value = chip.dataset.tpl || "";
+        input.focus();
+      });
+    });
+
+    $("form-create-exclusion").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const patInput = $("input-exclude-pattern");
+      const noteInput = $("input-exclude-note");
+      const pattern = patInput.value.trim();
+      if (!pattern) return;
+
+      try {
+        const res = await apiRequest("/api/exclusions", {
+          method: "POST",
+          body: {
+            pattern,
+            rule_type: "auto",
+            note: noteInput.value.trim(),
+            apply_now: true,
+          },
+        });
+        patInput.value = "";
+        noteInput.value = "";
+        applyStatsToDom(res.stats);
+        await Promise.all([loadExclusionsModalData(), loadTags(), loadBooks()]);
+        showToast(`排除规则「${res.rule.pattern}」已生效`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("exclusion-folders-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest("[data-pick-exclude-folder]");
+      if (!btn || btn.disabled) return;
+      const folderPath = btn.dataset.pickExcludeFolder;
+      try {
+        const res = await apiRequest("/api/exclusions", {
+          method: "POST",
+          body: {
+            pattern: folderPath,
+            rule_type: "folder",
+            note: "子目录剪枝跳过",
+            apply_now: true,
+          },
+        });
+        applyStatsToDom(res.stats);
+        await Promise.all([loadExclusionsModalData(), loadTags(), loadBooks()]);
+        showToast(`已排除目录「${res.rule.pattern}」`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("exclusion-rules-list").addEventListener("click", async (e) => {
+      const toggleBtn = e.target.closest("[data-toggle-exclude-rule]");
+      if (toggleBtn) {
+        const rid = Number(toggleBtn.dataset.toggleExcludeRule);
+        const currEnabled = toggleBtn.dataset.ruleEnabled === "true";
+        try {
+          const res = await apiRequest(`/api/exclusions/${rid}`, {
+            method: "PATCH",
+            body: { enabled: !currEnabled, apply_now: true },
+          });
+          applyStatsToDom(res.stats);
+          await Promise.all([loadExclusionsModalData(), loadTags(), loadBooks()]);
+          showToast(!currEnabled ? "规则已启用" : "规则已停用");
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      const delBtn = e.target.closest("[data-delete-exclude-rule]");
+      if (delBtn) {
+        const rid = Number(delBtn.dataset.deleteExcludeRule);
+        try {
+          const res = await apiRequest(`/api/exclusions/${rid}`, { method: "DELETE" });
+          applyStatsToDom(res.stats);
+          await Promise.all([loadExclusionsModalData(), loadTags(), loadBooks()]);
+          showToast("排除规则已删除");
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+
+    $("btn-apply-exclusions-hide").addEventListener("click", async () => {
+      try {
+        const res = await apiRequest("/api/exclusions/apply?purge=false", { method: "POST" });
+        applyStatsToDom(res.stats);
+        await Promise.all([loadExclusionsModalData(), loadTags(), loadBooks()]);
+        showToast(`已同步隐藏状态（新隐藏 ${res.applied.newly_hidden} 册，恢复 ${res.applied.restored} 册）`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("btn-apply-exclusions-purge").addEventListener("click", async () => {
+      if (
+        !window.confirm(
+          "确定从 SQLite 索引库与解析缓存中清理所有已命中排除规则的记录吗？（磁盘原始小说文件绝不会被修改或删除）"
+        )
+      ) {
+        return;
+      }
+      try {
+        const res = await apiRequest("/api/exclusions/apply?purge=true", { method: "POST" });
+        applyStatsToDom(res.stats);
+        await Promise.all([loadExclusionsModalData(), loadTags(), loadBooks()]);
+        showToast(`已从索引库清理 ${res.applied.purged} 条命中记录（磁盘源文件完好无损）`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // Quick Exclude Modal buttons & Edit Modal bridge
+    $("btn-qe-file").addEventListener("click", () => submitQuickExclude("file"));
+    $("btn-qe-folder").addEventListener("click", () => submitQuickExclude("folder"));
+    $("btn-edit-open-exclude").addEventListener("click", () => {
+      const bid = Number($("edit-book-id").value);
+      if (bid) openQuickExcludeModal(bid);
+    });
+
     // Tag Manager Modal
     $("btn-open-tag-manager").addEventListener("click", () => {
       renderTagManagerModal();
@@ -1921,7 +2210,6 @@
     $("btn-footer-back-shelf").addEventListener("click", closeReaderToBookshelf);
     $("callout-dismiss-zone").addEventListener("click", closeReaderCalloutMenu);
 
-    // 1) Scroll Mode: Reliable mobile touch/click differentiation from vertical scroll
     let lastScrollTime = 0;
     let scrollTouchOrigin = null;
     let scrollTouchMoved = false;
@@ -1975,13 +2263,12 @@
 
       const rx = e.clientX / Math.max(1, window.innerWidth);
       const ry = e.clientY / Math.max(1, window.innerHeight);
-      // Generous central body tap zone opens/closes callout menu cleanly
       if (rx >= 0.08 && rx <= 0.92 && ry >= 0.08 && ry <= 0.92) {
         toggleReaderCalloutMenu();
       }
     });
 
-    // 2) Paginated Mode: Horizontal swipe turns pages; Left 30% Prev | Center 40% Menu | Right 30% Next
+    // Paginated Mode
     let pagedTouchOrigin = null;
     let lastPagedSwipeTime = 0;
     const pagedEl = $("reader-paged-container");
@@ -2027,7 +2314,6 @@
       }
     });
 
-    // Keyboard navigation
     window.addEventListener("keydown", (e) => {
       if (!state.reader.active) return;
       if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
@@ -2056,7 +2342,6 @@
       }
     });
 
-    // Chapter Prev / Next & Scrubber
     const goPrevChapter = () => {
       if (state.reader.chapterIndex > 0) {
         loadReaderChapter(state.reader.chapterIndex - 1, { targetRatio: 0 });
@@ -2085,12 +2370,10 @@
       loadReaderChapter(idx, { targetRatio: 0 });
     });
 
-    // Bottom Dock Tab Buttons (All open compact bottom drawers!)
     document.querySelectorAll(".callout-tab-btn[data-panel]").forEach((btn) => {
       btn.addEventListener("click", () => switchCalloutSubpanel(btn.dataset.panel));
     });
 
-    // TOC Bottom Drawer controls
     $("toc-search-input").addEventListener("input", (e) => {
       state.reader.tocFilter = e.target.value;
       renderTocList();
@@ -2110,7 +2393,6 @@
       loadReaderChapter(idx, { targetRatio: 0 });
     });
 
-    // Reader "已整理" switches, Favorite, Status, Rating, Case-Normalized Quick Tags
     const toggleReaderOrganized = () => {
       if (state.reader.book) toggleBookOrganized(state.reader.book.id);
     };
@@ -2205,7 +2487,6 @@
       }
     });
 
-    // Bookmarks: Same-page toggle (Add if absent, Delete if already bookmarked on this page!)
     $("btn-callout-quick-bookmark").addEventListener("click", () => {
       toggleCurrentPositionBookmark(null);
     });

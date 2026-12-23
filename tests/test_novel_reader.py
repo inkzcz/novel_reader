@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.3.0",
+            app_version="0.4.0",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.3.1",
+            app_version="0.4.1",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.3.1")
+            self.assertEqual(health["version"], "0.4.1")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -386,6 +386,85 @@ class NovelReaderTestCase(unittest.TestCase):
         db.init_schema()
         classic_books = self.client.get("/api/books", params={"include_tag_names": "classic"}).json()
         self.assertEqual({x["id"] for x in classic_books["items"]}, {b1, b2})
+
+    def test_09_selective_exclusion_directory_pruning_and_index_cleanup(self) -> None:
+        # Prepare nested folders & files on disk
+        (self.novels_dir / "backups" / "deep").mkdir(parents=True, exist_ok=True)
+        (self.novels_dir / "quarantine").mkdir(parents=True, exist_ok=True)
+        (self.novels_dir / "notes").mkdir(parents=True, exist_ok=True)
+
+        f_bak1 = self.novels_dir / "backups" / "旧版备份一.txt"
+        f_bak2 = self.novels_dir / "backups" / "deep" / "旧版备份二.txt"
+        f_quar = self.novels_dir / "quarantine" / "待核对记录.txt"
+        f_draft = self.novels_dir / "notes" / "draft_草稿.txt"
+        f_keep = self.novels_dir / "notes" / "正式笔记.txt"
+
+        for fp in (f_bak1, f_bak2, f_quar, f_draft, f_keep):
+            fp.write_text(f"第一章 正文\n内容：{fp.name}\n", encoding="utf-8")
+
+        # Initial scan indexes all 5 new files (total 4 + 5 = 9)
+        self.client.post("/api/library/scan")
+        self.assertEqual(self.client.get("/api/books").json()["total"], 9)
+
+        folders = [x["path"] for x in self.client.get("/api/library/folders").json()["items"]]
+        self.assertIn("backups/", folders)
+        self.assertIn("notes/", folders)
+
+        # Safety guards: forbid excluding root or '*'
+        for invalid_pat in ("", "/", ".", "*", "../outside"):
+            bad = self.client.post("/api/exclusions", json={"pattern": invalid_pat})
+            self.assertIn(bad.status_code, {400, 422})
+
+        # 1) Exclude directory 'backups/' -> hides 2 books immediately
+        r_dir = self.client.post(
+            "/api/exclusions",
+            json={"pattern": "backups/", "rule_type": "folder", "apply_now": True},
+        )
+        self.assertEqual(r_dir.status_code, 201)
+        self.assertEqual(r_dir.json()["applied"]["newly_hidden"], 2)
+        self.assertEqual(self.client.get("/api/books").json()["total"], 7)
+
+        # 2) Exclude specific file & wildcard pattern
+        r_file = self.client.post(
+            "/api/exclusions",
+            json={"pattern": "quarantine/待核对记录.txt", "rule_type": "file", "apply_now": True},
+        )
+        self.assertEqual(r_file.status_code, 201)
+
+        r_glob = self.client.post(
+            "/api/exclusions",
+            json={"pattern": "draft_*.txt", "rule_type": "glob", "apply_now": True},
+        )
+        self.assertEqual(r_glob.status_code, 201)
+        glob_rule_id = r_glob.json()["rule"]["id"]
+
+        # Only '正式笔记.txt' remains visible among the 5 newly created files (4 + 1 = 5)
+        visible_titles = {b["title"] for b in self.client.get("/api/books").json()["items"]}
+        self.assertEqual(len(visible_titles), 5)
+        self.assertIn("正式笔记", visible_titles)
+        self.assertNotIn("旧版备份一", visible_titles)
+        self.assertNotIn("待核对记录", visible_titles)
+        self.assertNotIn("draft_草稿", visible_titles)
+
+        # 3) Force rescan verifies directory-level pruning skips 'backups/' without descending
+        scan_res = self.client.post("/api/library/scan", params={"force": "true"}).json()["scan"]
+        self.assertGreaterEqual(scan_res["pruned_dirs"], 1)
+        self.assertGreaterEqual(scan_res["skipped_excluded_files"], 2)
+        self.assertEqual(self.client.get("/api/books").json()["total"], 5)
+
+        # 4) Temporarily disable wildcard rule -> restores 'draft_草稿' onto bookshelf immediately
+        self.client.patch(f"/api/exclusions/{glob_rule_id}", json={"enabled": False, "apply_now": True})
+        self.assertEqual(self.client.get("/api/books").json()["total"], 6)
+        self.client.patch(f"/api/exclusions/{glob_rule_id}", json={"enabled": True, "apply_now": True})
+        self.assertEqual(self.client.get("/api/books").json()["total"], 5)
+
+        # 5) One-click purge removes matched rows from SQLite index while leaving ALL disk source files untouched
+        purge_res = self.client.post("/api/exclusions/apply", params={"purge": "true"}).json()
+        self.assertEqual(purge_res["applied"]["purged"], 4)
+        self.assertEqual(purge_res["stats"]["excluded"], 0)
+
+        for fp in (f_bak1, f_bak2, f_quar, f_draft, f_keep):
+            self.assertTrue(fp.exists(), f"Source file must never be deleted: {fp}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Non-blocking background & incremental library scanner with content-fingerprint preservation."""
+"""Non-blocking background & incremental library scanner with directory-level exclusion pruning."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Any
 
 from app.converter import normalize_search_text
 from app.db import Database, utc_now_iso
+from app.exclusions import ExclusionMatcher
 from app.parser import SUPPORTED_EXTENSIONS, BookParserService
 
 
@@ -53,7 +54,7 @@ def compute_file_sha256(file_path: Path) -> str:
 
 
 class LibraryScanner:
-    """Thread-safe incremental & force library scanner supporting non-blocking async execution."""
+    """Thread-safe incremental & force library scanner with directory-level exclusion pruning."""
 
     def __init__(
         self,
@@ -122,13 +123,20 @@ class LibraryScanner:
     def _run_scan_worker(self, force: bool) -> None:
         try:
             self.scan(force=force, _from_worker=True)
-        except Exception as exc:  # pragma: no cover - defensive background reporting
+        except Exception as exc:  # pragma: no cover
             self._update_state(
                 running=False,
                 phase="failed",
                 finished_at=utc_now_iso(),
                 error=str(exc),
             )
+
+    def _load_active_matcher(self) -> ExclusionMatcher:
+        with self.db.session() as conn:
+            rows = conn.execute(
+                "SELECT id, pattern, rule_type, enabled FROM exclude_rules WHERE enabled = 1 ORDER BY id ASC"
+            ).fetchall()
+        return ExclusionMatcher([dict(r) for r in rows])
 
     def scan(self, force: bool = False, *, _from_worker: bool = False) -> dict[str, Any]:
         """Execute incremental (or forced full) library scan safely under lock."""
@@ -174,12 +182,34 @@ class LibraryScanner:
     def _execute_scan(self, *, force: bool, started_at: str, t0: float) -> dict[str, Any]:
         self.novels_dir.mkdir(parents=True, exist_ok=True)
         root = self.novels_dir.resolve()
+        matcher = self._load_active_matcher()
 
         disk_files: dict[str, tuple[Path, int, int, str]] = {}
+        pruned_dirs = 0
+        skipped_excluded_files = 0
+
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            rel_dir_path = Path(dirpath).relative_to(root).as_posix()
+            rel_dir = "" if rel_dir_path == "." else rel_dir_path
+
+            # Directory-level pruning: directly skip hidden & rule-matched subdirectories before descending!
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                if d.startswith("."):
+                    continue
+                child_rel_dir = f"{rel_dir}/{d}" if rel_dir else d
+                if matcher.is_dir_excluded(child_rel_dir):
+                    pruned_dirs += 1
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
             for fname in filenames:
                 if fname.startswith(".") or fname.startswith("~$"):
+                    continue
+                rel_path = f"{rel_dir}/{fname}" if rel_dir else fname
+                if matcher.is_file_excluded(rel_path):
+                    skipped_excluded_files += 1
                     continue
                 ext = Path(fname).suffix.lower()
                 if ext not in SUPPORTED_EXTENSIONS:
@@ -189,7 +219,6 @@ class LibraryScanner:
                     st = full_path.stat()
                 except OSError:
                     continue
-                rel_path = full_path.relative_to(root).as_posix()
                 disk_files[rel_path] = (full_path, st.st_size, st.st_mtime_ns, ext)
 
         total_on_disk = len(disk_files)
@@ -205,6 +234,7 @@ class LibraryScanner:
         relinked = 0
         unchanged = 0
         marked_missing = 0
+        excluded_hidden = 0
         cache_invalidated_ids: list[int] = []
 
         if force and self.parser is not None:
@@ -214,7 +244,7 @@ class LibraryScanner:
             existing_rows = conn.execute(
                 """
                 SELECT id, content_hash, rel_path, filename, title, title_custom,
-                       author, author_custom, file_size, mtime_ns, is_missing
+                       author, author_custom, file_size, mtime_ns, is_missing, is_excluded
                 FROM books
                 """
             ).fetchall()
@@ -223,13 +253,30 @@ class LibraryScanner:
                 row["rel_path"]: dict(row) for row in existing_rows
             }
 
+            now = utc_now_iso()
+            excluded_existing_ids: set[int] = set()
+
+            # First pass on DB rows: hide any existing indexed records that match active exclusion rules
+            for row_dict in existing_by_path.values():
+                if matcher.is_file_excluded(row_dict["rel_path"]):
+                    excluded_existing_ids.add(int(row_dict["id"]))
+                    if int(row_dict["is_excluded"] or 0) == 0:
+                        conn.execute(
+                            "UPDATE books SET is_excluded = 1, updated_at = ? WHERE id = ?",
+                            (now, row_dict["id"]),
+                        )
+                        excluded_hidden += 1
+
+            # Non-excluded DB books whose paths are no longer on disk are candidates for rename/move relinking
             orphan_candidates_by_hash: dict[str, list[dict[str, Any]]] = {}
             for row_dict in existing_by_path.values():
-                if row_dict["rel_path"] not in disk_files:
+                if (
+                    int(row_dict["id"]) not in excluded_existing_ids
+                    and row_dict["rel_path"] not in disk_files
+                ):
                     orphan_candidates_by_hash.setdefault(row_dict["content_hash"], []).append(row_dict)
 
             claimed_orphan_ids: set[int] = set()
-            now = utc_now_iso()
 
             for idx, (rel_path, (full_path, size, mtime_ns, ext)) in enumerate(sorted(disk_files.items()), start=1):
                 filename = full_path.name
@@ -247,13 +294,19 @@ class LibraryScanner:
 
                 if rel_path in existing_by_path:
                     row = existing_by_path[rel_path]
-                    is_same_stat = (
-                        row["file_size"] == size
-                        and row["mtime_ns"] == mtime_ns
-                        and row["is_missing"] == 0
-                    )
-                    if is_same_stat and not force:
+                    was_excluded_or_missing = int(row["is_missing"] or 0) != 0 or int(row["is_excluded"] or 0) != 0
+                    is_same_stat = row["file_size"] == size and row["mtime_ns"] == mtime_ns
+
+                    if is_same_stat and not was_excluded_or_missing and not force:
                         unchanged += 1
+                        continue
+
+                    if is_same_stat and was_excluded_or_missing and not force:
+                        conn.execute(
+                            "UPDATE books SET is_missing = 0, is_excluded = 0, updated_at = ? WHERE id = ?",
+                            (now, row["id"]),
+                        )
+                        updated += 1
                         continue
 
                     new_hash = compute_file_sha256(full_path)
@@ -278,6 +331,7 @@ class LibraryScanner:
                             mtime_ns = ?,
                             chapter_count = CASE WHEN ? THEN 0 ELSE chapter_count END,
                             is_missing = 0,
+                            is_excluded = 0,
                             updated_at = ?
                         WHERE id = ?
                         """,
@@ -337,6 +391,7 @@ class LibraryScanner:
                             file_size = ?,
                             mtime_ns = ?,
                             is_missing = 0,
+                            is_excluded = 0,
                             updated_at = ?
                         WHERE id = ?
                         """,
@@ -365,9 +420,9 @@ class LibraryScanner:
                             title, title_custom, title_norm,
                             author, author_custom, author_norm,
                             filename_norm, folder_norm,
-                            file_size, mtime_ns, is_missing,
+                            file_size, mtime_ns, is_missing, is_excluded,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?)
                         """,
                         (
                             content_hash,
@@ -389,14 +444,16 @@ class LibraryScanner:
                     added += 1
 
             for row_dict in existing_by_path.values():
+                rid = int(row_dict["id"])
                 if (
-                    row_dict["rel_path"] not in disk_files
-                    and row_dict["id"] not in claimed_orphan_ids
+                    rid not in excluded_existing_ids
+                    and row_dict["rel_path"] not in disk_files
+                    and rid not in claimed_orphan_ids
                     and row_dict["is_missing"] == 0
                 ):
                     conn.execute(
                         "UPDATE books SET is_missing = 1, updated_at = ? WHERE id = ?",
-                        (now, row_dict["id"]),
+                        (now, rid),
                     )
                     marked_missing += 1
 
@@ -415,6 +472,9 @@ class LibraryScanner:
             "relinked": relinked,
             "unchanged": unchanged,
             "marked_missing": marked_missing,
+            "pruned_dirs": pruned_dirs,
+            "skipped_excluded_files": skipped_excluded_files,
+            "excluded_hidden": excluded_hidden,
             "started_at": started_at,
             "scanned_at": finished_at,
             "duration_ms": duration_ms,
