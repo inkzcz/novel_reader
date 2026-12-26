@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.5.0</span>
+              <span id="app-version-badge" class="version-badge">v0.5.1</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -422,8 +422,8 @@
             </div>
           </div>
 
-          <!-- Bottom Drawer 3: Quick Tags, Organized & Reading Status -->
-          <div id="panel-tags" class="subpanel-body hidden">
+          <!-- Bottom Drawer 3: Quick Tags, Author, Organized & Reading Status -->
+          <div id="panel-tags" class="subpanel-body subpanel-tags hidden">
             <div class="compact-setting-line compact-wrap-between">
               <div class="pill-group" id="reader-status-pills">
                 <button type="button" class="reader-pill" data-rstatus="unread">未读</button>
@@ -437,6 +437,32 @@
                 <div id="reader-rating-stars" class="star-picker"></div>
               </div>
             </div>
+
+            <div class="reader-author-block">
+              <form id="form-reader-author" class="inline-form reader-author-form">
+                <input
+                  id="input-reader-author"
+                  type="text"
+                  class="reader-input-sm"
+                  maxlength="100"
+                  list="datalist-existing-authors"
+                  placeholder="输入作者名，或从右侧/下方选用已有作者..."
+                  autocomplete="off"
+                />
+                <select id="select-reader-author" class="reader-select-sm reader-author-select" aria-label="选择已有作者">
+                  <option value="">已有作者...</option>
+                </select>
+                <button type="submit" class="callout-chip-btn active">设作者</button>
+                <button type="button" id="btn-reader-clear-author" class="callout-chip-btn hidden" title="清空当前书目作者">清空</button>
+              </form>
+
+              <div id="reader-existing-authors-wrap" class="quick-tag-block hidden">
+                <span class="c-label">已有作者（点击直接选用）：</span>
+                <div id="reader-existing-authors" class="tag-capsule-wrap"></div>
+              </div>
+            </div>
+
+            <div class="subpanel-divider"></div>
 
             <form id="form-reader-new-tag" class="inline-form">
               <input id="input-reader-new-tag" type="text" class="reader-input-sm" maxlength="48" placeholder="新建或关联标签（如 题材:科幻，大小写自动归一）" />
@@ -484,7 +510,7 @@
           <nav class="callout-nav-tabs" aria-label="阅读器底部菜单">
             <button type="button" class="callout-tab-btn" data-panel="toc">目录</button>
             <button type="button" class="callout-tab-btn" data-panel="settings">护眼 · 排版</button>
-            <button type="button" class="callout-tab-btn" data-panel="tags">标签 · 整理</button>
+            <button type="button" class="callout-tab-btn" data-panel="tags">标签 · 作者</button>
             <button type="button" class="callout-tab-btn" data-panel="bookmarks">书签 <span id="tab-bookmark-count"></span></button>
           </nav>
         </div>
@@ -641,7 +667,7 @@
         </div>
         <div class="form-field">
           <label for="edit-book-author">作者</label>
-          <input id="edit-book-author" type="text" class="input" maxlength="100" placeholder="可选" />
+          <input id="edit-book-author" type="text" class="input" maxlength="100" list="datalist-existing-authors" placeholder="可选（可下拉选用已有作者）" />
         </div>
         <div class="form-row-two">
           <div class="form-field">
@@ -721,6 +747,8 @@
       </div>
     </div>
   </div>
+
+  <datalist id="datalist-existing-authors"></datalist>
 
   <script src="/static/app.js"></script>
 </body>

@@ -209,6 +209,7 @@ class Database:
                 END;
 
                 CREATE INDEX IF NOT EXISTS idx_books_content_hash ON books(content_hash);
+                CREATE INDEX IF NOT EXISTS idx_books_author_norm ON books(author_norm);
                 CREATE INDEX IF NOT EXISTS idx_books_organized ON books(organized);
                 CREATE INDEX IF NOT EXISTS idx_books_reading_status ON books(reading_status);
                 CREATE INDEX IF NOT EXISTS idx_books_ext ON books(ext);

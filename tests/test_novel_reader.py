@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.5.0",
+            app_version="0.5.1",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.5.1",
+            app_version="0.5.2",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.5.1")
+            self.assertEqual(health["version"], "0.5.2")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -800,6 +800,49 @@ class NovelReaderTestCase(unittest.TestCase):
             },
         ).json()["progress"]
         self.assertEqual(prog["chapter_index"], 1)
+
+    def test_15_existing_authors_aggregation_and_reader_author_assignment(self) -> None:
+        # Initially two books have authors from filename parsing: '林海' and '陳墨'
+        authors_raw = self.client.get("/api/authors").json()["items"]
+        self.assertEqual({a["name"] for a in authors_raw}, {"林海", "陳墨"})
+
+        # Simplified OpenCC mode returns display_name '陈墨' and supports Simp/Trad search filter
+        authors_simp = self.client.get(
+            "/api/authors",
+            params={"q": "陈墨", "simplified": "true", "mode": "tw2sp"},
+        ).json()["items"]
+        self.assertEqual(len(authors_simp), 1)
+        self.assertEqual(authors_simp[0]["name"], "陳墨")
+        self.assertEqual(authors_simp[0]["display_name"], "陈墨")
+
+        # Assign existing author '林海' to an authorless book from reader tag/author drawer
+        books = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        b_glacier_id = books["冰川考察手记"]["id"]
+        b_space_id = books["星际观测档案"]["id"]
+        self.assertEqual(books["冰川考察手记"]["author"], "")
+
+        patched_existing = self.client.patch(
+            f"/api/books/{b_glacier_id}",
+            params={"simplified": "true"},
+            json={"author": "林海"},
+        ).json()["book"]
+        self.assertEqual(patched_existing["author"], "林海")
+        self.assertEqual(patched_existing["display_author"], "林海")
+
+        # Assign a brand-new author '周岚' to another book -> immediately appears in /api/authors
+        self.client.patch(f"/api/books/{b_space_id}", json={"author": "周岚"})
+
+        updated_authors = self.client.get("/api/authors").json()["items"]
+        by_name = {a["name"]: a["book_count"] for a in updated_authors}
+        self.assertEqual(by_name["林海"], 2)
+        self.assertEqual(by_name["陳墨"], 1)
+        self.assertEqual(by_name["周岚"], 1)
+
+        # Clearing author removes book from author count cleanly
+        cleared = self.client.patch(f"/api/books/{b_space_id}", json={"author": ""}).json()["book"]
+        self.assertEqual(cleared["author"], "")
+        after_clear_names = {a["name"] for a in self.client.get("/api/authors").json()["items"]}
+        self.assertNotIn("周岚", after_clear_names)
 
 
 if __name__ == "__main__":

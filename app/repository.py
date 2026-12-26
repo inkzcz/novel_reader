@@ -386,7 +386,60 @@ class BookRepository:
 
         return folders
 
-    # --- Tags & Bookshelf Queries ---
+    # --- Authors, Tags & Bookshelf Queries ---
+
+    def list_authors(
+        self,
+        q: str = "",
+        *,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Return distinct existing non-empty authors across active books for quick selection."""
+        safe_limit = max(1, min(500, int(limit)))
+        q_stripped = q.strip()
+        params: list[Any] = []
+        extra_where = ""
+        if q_stripped:
+            q_norm = normalize_search_text(q_stripped)
+            extra_where = "AND (b.author_norm LIKE ? OR LOWER(b.author) LIKE LOWER(?))"
+            params.extend([f"%{q_norm}%", f"%{q_stripped}%"])
+
+        with self.db.session() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    TRIM(b.author) AS name,
+                    CASE WHEN b.author_norm != '' THEN b.author_norm ELSE LOWER(TRIM(b.author)) END AS norm_key,
+                    COUNT(*) AS book_count,
+                    MAX(b.updated_at) AS last_used_at
+                FROM books b
+                WHERE b.is_missing = 0
+                  AND b.is_excluded = 0
+                  AND b.file_size > 0
+                  AND TRIM(b.author) != ''
+                  {extra_where}
+                GROUP BY norm_key
+                ORDER BY book_count DESC, last_used_at DESC, norm_key ASC
+                LIMIT ?
+                """,
+                [*params, safe_limit],
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            raw_name = r["name"]
+            items.append(
+                {
+                    "name": raw_name,
+                    "display_name": to_simplified(raw_name, opencc_mode) if simplified else raw_name,
+                    "author_norm": r["norm_key"],
+                    "book_count": int(r["book_count"] or 0),
+                    "last_used_at": r["last_used_at"],
+                }
+            )
+        return items
 
     def list_tags(self, q: str = "", simplified: bool = False, opencc_mode: str = "tw2sp") -> list[dict[str, Any]]:
         q_norm = canonical_tag_key(q)
@@ -1150,7 +1203,14 @@ class BookRepository:
             "progress": progress,
         }
 
-    def update_book(self, book_id: int, updates: dict[str, Any]) -> dict[str, Any] | None:
+    def update_book(
+        self,
+        book_id: int,
+        updates: dict[str, Any],
+        *,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> dict[str, Any] | None:
         now = utc_now_iso()
         with self.db.session() as conn:
             existing = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
@@ -1211,7 +1271,7 @@ class BookRepository:
                         (now, tid),
                     )
 
-        return self.get_book(book_id)
+        return self.get_book(book_id, simplified=simplified, opencc_mode=opencc_mode)
 
     def update_chapter_count(self, book_id: int, chapter_count: int) -> None:
         with self.db.session() as conn:
