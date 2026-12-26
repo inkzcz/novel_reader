@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 LABEL org.opencontainers.image.title="novel_reader" \
       org.opencontainers.image.description="轻量级本地小说/文档库管理与移动端护眼阅读器" \
-      org.opencontainers.image.version="0.5.1"
+      org.opencontainers.image.version="0.5.2"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

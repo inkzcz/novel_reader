@@ -17,16 +17,27 @@ def _get_converter(mode: str) -> OpenCC:
     return OpenCC(safe_mode)
 
 
+@lru_cache(maxsize=16384)
+def _convert_short_cached(text: str, mode: str) -> str:
+    return _get_converter(mode).convert(text)
+
+
+@lru_cache(maxsize=16384)
+def _normalize_short_cached(text: str) -> str:
+    simplified = _convert_short_cached(text, "tw2sp").casefold()
+    return _WHITESPACE_RE.sub(" ", simplified).strip()
+
+
 def to_simplified(text: str, mode: str = "tw2sp") -> str:
     """Convert Traditional Chinese text to Simplified Chinese purely offline.
 
-    Modes:
-    - 'tw2sp': Traditional to Simplified including common regional vocabulary mapping (default).
-    - 't2s': Character-level Traditional to Simplified conversion.
-    - 'hk2s': Hong Kong Traditional variant to Simplified conversion.
+    Short strings (<= 96 chars: tag names, authors, titles, chapter headings) use a bounded
+    LRU cache so rendering thousands of tags takes < 1ms without caching chapter body text.
     """
     if not text:
         return ""
+    if len(text) <= 96:
+        return _convert_short_cached(text, mode)
     return _get_converter(mode).convert(text)
 
 
@@ -34,5 +45,7 @@ def normalize_search_text(text: str) -> str:
     """Normalize text into simplified case-folded form for case-insensitive & Simp/Trad matching."""
     if not text:
         return ""
+    if len(text) <= 96:
+        return _normalize_short_cached(text)
     simplified = to_simplified(text, mode="tw2sp").casefold()
     return _WHITESPACE_RE.sub(" ", simplified).strip()

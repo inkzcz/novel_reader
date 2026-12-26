@@ -293,11 +293,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @application.get("/api/tags")
     def list_tags(
         q: str = Query(default=""),
+        sort: str = Query(default="popular", pattern="^(popular|category|recent|name)$"),
+        limit: int = Query(default=0, ge=0, le=5000),
         simplified: bool = Query(default=False),
         mode: str = Query(default=settings.opencc_mode),
     ) -> dict[str, Any]:
-        items = repo.list_tags(q=q, simplified=simplified, opencc_mode=mode)
-        return {"items": items}
+        items = repo.list_tags(q=q, simplified=simplified, opencc_mode=mode, sort=sort, limit=limit)
+        return {"items": items, "total": len(items)}
+
+    @application.delete("/api/tags/unused")
+    def delete_unused_tags() -> dict[str, Any]:
+        removed = repo.purge_unused_tags()
+        return {"removed": removed, "stats": repo.get_library_stats()}
 
     @application.post("/api/tags", status_code=201)
     def create_tag(req: TagCreateRequest) -> dict[str, Any]:
