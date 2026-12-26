@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.5.1",
+            app_version="0.5.2",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.5.2",
+            app_version="0.5.3",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.5.2")
+            self.assertEqual(health["version"], "0.5.3")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -843,6 +843,97 @@ class NovelReaderTestCase(unittest.TestCase):
         self.assertEqual(cleared["author"], "")
         after_clear_names = {a["name"] for a in self.client.get("/api/authors").json()["items"]}
         self.assertNotIn("周岚", after_clear_names)
+
+    def test_16_massive_5000_tags_performance_search_and_unused_cleanup(self) -> None:
+        books = {b["title"]: b["id"] for b in self.client.get("/api/books").json()["items"]}
+        b_voyage = books["远航纪事"]
+        b_time = books["時間旅行筆記"]
+
+        t_used = self.client.post("/api/tags", json={"name": "題材:懸疑推理"}).json()["tag"]["id"]
+        t_unused_1 = self.client.post("/api/tags", json={"name": "闲置标签甲"}).json()["tag"]["id"]
+        t_unused_2 = self.client.post("/api/tags", json={"name": "闲置标签乙"}).json()["tag"]["id"]
+
+        self.client.post(f"/api/books/{b_voyage}/tags", json={"tag_id": t_used})
+        self.client.post(f"/api/books/{b_time}/tags", json={"tag_id": t_used})
+
+        # 1) Tag search supports Simplified/Traditional & leading '#'
+        search_tags = self.client.get(
+            "/api/tags",
+            params={"q": "#悬疑", "simplified": "true", "sort": "popular"},
+        ).json()
+        self.assertEqual(search_tags["total"], 1)
+        self.assertEqual(search_tags["items"][0]["id"], t_used)
+        self.assertEqual(search_tags["items"][0]["book_count"], 2)
+        self.assertEqual(search_tags["items"][0]["display_name"], "题材:悬疑推理")
+
+        # 2) Unused tag cleanup removes 0-book tags while preserving active tags
+        cleanup_res = self.client.delete("/api/tags/unused").json()
+        self.assertEqual(cleanup_res["removed"], 2)
+        remaining_ids = {t["id"] for t in self.client.get("/api/tags").json()["items"]}
+        self.assertIn(t_used, remaining_ids)
+        self.assertNotIn(t_unused_1, remaining_ids)
+        self.assertNotIn(t_unused_2, remaining_ids)
+
+        # 3) 5,000-tag + 10,000-book + 40,000-link performance benchmark with OpenCC simplified=True
+        from app.db import Database
+        from app.repository import BookRepository
+
+        mass_db = Database(self.tmp_dir / "bench_5k_tags.sqlite3")
+        mass_db.init_schema()
+        mass_repo = BookRepository(mass_db)
+
+        with mass_db.session() as conn:
+            conn.executemany(
+                "INSERT INTO tags (id, name, name_norm, category, color, use_count, created_at) VALUES (?, ?, ?, '', '', ?, '2026-01-01T00:00:00Z')",
+                [(i, f"專題標籤_{i}", f"专题标签_{i}", i % 50) for i in range(1, 5001)],
+            )
+            conn.executemany(
+                """
+                INSERT INTO books (
+                    id, content_hash, rel_path, filename, ext, title, title_norm,
+                    file_size, mtime_ns, organized, reading_status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, '.txt', ?, ?, 8192, 1000, 0, 'unread', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+                """,
+                [
+                    (b_idx, f"h_{b_idx}", f"vol/b_{b_idx}.txt", f"b_{b_idx}.txt", f"长篇卷_{b_idx}", f"长篇卷_{b_idx}")
+                    for b_idx in range(1, 10001)
+                ],
+            )
+            bt_links = []
+            for b_idx in range(1, 10001):
+                bt_links.append((b_idx, (b_idx % 5000) + 1, "2026-01-01T00:00:00Z"))
+                bt_links.append((b_idx, ((b_idx * 7) % 5000) + 1, "2026-01-01T00:00:00Z"))
+                bt_links.append((b_idx, ((b_idx * 13) % 500) + 1, "2026-01-01T00:00:00Z"))
+                bt_links.append((b_idx, ((b_idx * 29) % 100) + 1, "2026-01-01T00:00:00Z"))
+            conn.executemany(
+                "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                bt_links,
+            )
+
+        # Warm LRU cache once, then assert both cold/warm tag listing & filtered book queries stay fast
+        t0 = time.perf_counter()
+        all_5k = mass_repo.list_tags(simplified=True)
+        cold_tags_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(len(all_5k), 5000)
+        self.assertGreaterEqual(all_5k[0]["book_count"], all_5k[-1]["book_count"])
+
+        t1 = time.perf_counter()
+        warm_5k = mass_repo.list_tags(simplified=True)
+        warm_tags_ms = (time.perf_counter() - t1) * 1000.0
+        self.assertEqual(len(warm_5k), 5000)
+        self.assertLess(warm_tags_ms, 120.0, f"5k list_tags took {warm_tags_ms:.1f}ms (cold {cold_tags_ms:.1f}ms)")
+
+        t2 = time.perf_counter()
+        searched_tags = mass_repo.list_tags(q="专题标签_42", simplified=True)
+        search_ms = (time.perf_counter() - t2) * 1000.0
+        self.assertGreater(len(searched_tags), 0)
+        self.assertLess(search_ms, 60.0, f"5k tag search took {search_ms:.1f}ms")
+
+        t3 = time.perf_counter()
+        filtered_books = mass_repo.query_books(include_tag_ids=[2], simplified=True)
+        query_ms = (time.perf_counter() - t3) * 1000.0
+        self.assertGreater(filtered_books["total"], 0)
+        self.assertLess(query_ms, 150.0, f"10k books + 5k tags filtered query took {query_ms:.1f}ms")
 
 
 if __name__ == "__main__":

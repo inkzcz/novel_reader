@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.5.1</span>
+              <span id="app-version-badge" class="version-badge">v0.5.2</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -170,11 +170,20 @@
           </div>
         </div>
 
-        <!-- Multi-Tag Combinatorial Filter (AND / NOT) -->
+        <!-- Multi-Tag Combinatorial Filter (AND / NOT) with Fast Tag Search & Windowed Rendering -->
         <div class="tag-filter-section">
           <div class="tag-filter-header">
-            <span class="filter-label">标签组合</span>
-            <span class="tag-filter-hint">单击 <b>包含 (AND)</b> · 再点 <b>排除 (NOT)</b> · 三击取消（标签大小写自动归一）</span>
+            <span class="filter-label">标签组合 <small id="tag-total-badge" class="tag-total-badge"></small></span>
+            <div class="tag-search-inline-wrap">
+              <input
+                id="tag-filter-search-input"
+                type="search"
+                class="input input-sm tag-filter-search-input"
+                placeholder="搜索标签筛选（支持简繁/大小写忽略，回车直接筛选首个命中）..."
+                autocomplete="off"
+              />
+            </div>
+            <span class="tag-filter-hint">单击 <b>包含(AND)</b> · 再点 <b>排除(NOT)</b> · 三击取消</span>
             <button type="button" id="btn-reset-filters" class="btn-link hidden">清空筛选条件</button>
           </div>
           <div id="tag-filter-list" class="tag-filter-list">
@@ -465,7 +474,7 @@
             <div class="subpanel-divider"></div>
 
             <form id="form-reader-new-tag" class="inline-form">
-              <input id="input-reader-new-tag" type="text" class="reader-input-sm" maxlength="48" placeholder="新建或关联标签（如 题材:科幻，大小写自动归一）" />
+              <input id="input-reader-new-tag" type="text" class="reader-input-sm" maxlength="48" placeholder="搜索已有标签或输入新标签（如 题材:科幻，打字实时过滤）..." autocomplete="off" />
               <button type="submit" class="callout-chip-btn active">+ 打标</button>
             </form>
 
@@ -475,7 +484,7 @@
             </div>
 
             <div class="quick-tag-block">
-              <span class="c-label">常用 / 最近标签（点击切换）：</span>
+              <span id="label-reader-recent-tags" class="c-label">常用 / 最近标签（点击切换）：</span>
               <div id="reader-recent-tags" class="tag-capsule-wrap"></div>
             </div>
           </div>
@@ -639,14 +648,41 @@
 
         <div id="tag-merge-panel" class="tag-merge-panel">
           <div class="tag-merge-row">
-            <span class="tag-merge-label">勾选下方源标签 (<strong id="merge-source-count">0</strong>) 合并至：</span>
+            <span class="tag-merge-label">已选源标签 (<strong id="merge-source-count">0</strong>) 合并至：</span>
+            <input
+              id="input-merge-target-filter"
+              type="search"
+              class="input input-sm tag-merge-filter-input"
+              placeholder="搜索目标标签..."
+              autocomplete="off"
+            />
             <select id="select-merge-target" class="select select-compact tag-merge-select" aria-label="合并目标标签">
               <option value="">选择目标标签...</option>
             </select>
+            <button type="button" id="btn-clear-merge-sources" class="btn btn-sm btn-surface hidden">取消勾选</button>
             <button type="button" id="btn-merge-tags" class="btn btn-sm btn-primary" disabled>执行合并</button>
           </div>
         </div>
 
+        <div class="tag-manager-toolbar">
+          <input
+            id="input-tag-manager-search"
+            type="search"
+            class="input input-sm tag-manager-search"
+            placeholder="搜索管理标签（按名称快速检索、批量勾选源标签或删除）..."
+            autocomplete="off"
+          />
+          <select id="select-tag-manager-sort" class="select select-compact" aria-label="标签排序方式">
+            <option value="popular">按关联册数 ↓</option>
+            <option value="recent">按最近使用 ↓</option>
+            <option value="name">按名称排序 A-Z</option>
+            <option value="zero">仅看 0 册空标签</option>
+          </select>
+          <button type="button" id="btn-select-visible-tags" class="btn btn-sm btn-surface" title="将当前搜索结果中的前 50 个标签加入合并源">勾选当前结果</button>
+          <button type="button" id="btn-purge-unused-tags" class="btn btn-sm btn-danger-outline" title="一键删除所有关联 0 册书目的空标签">清理空标签</button>
+        </div>
+
+        <div id="tag-manager-summary" class="muted-text tag-manager-summary"></div>
         <div id="tag-manager-list" class="tag-manager-list"></div>
       </div>
     </div>
@@ -702,12 +738,12 @@
           </label>
         </div>
         <div class="form-field">
-          <label>关联标签（点击勾选，或输入名称自动归一匹配/创建）</label>
+          <label>关联标签（点击勾选，或输入搜索/新建标签）</label>
           <div class="inline-form">
-            <input id="edit-book-quick-tag" type="text" class="input input-sm" maxlength="48" placeholder="输入标签名，如 专题:年度书单" />
+            <input id="edit-book-quick-tag" type="text" class="input input-sm" maxlength="48" placeholder="搜索已有标签或输入新建（如 专题:年度书单）..." autocomplete="off" />
             <button type="button" id="btn-edit-book-add-tag" class="btn btn-sm btn-surface">+ 添加</button>
           </div>
-          <div id="edit-book-tags-picker" class="tag-capsule-wrap"></div>
+          <div id="edit-book-tags-picker" class="tag-capsule-wrap tag-picker-scroll"></div>
         </div>
         <div class="modal-footer">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;">
@@ -732,11 +768,11 @@
       </div>
       <div class="modal-body">
         <div class="inline-form">
-          <input id="batch-new-tag-input" type="text" class="input input-sm" maxlength="48" placeholder="输入标签名直接纳入批量添加（大小写自动归一）..." />
+          <input id="batch-new-tag-input" type="text" class="input input-sm" maxlength="48" placeholder="搜索已有标签或输入新标签纳入批量添加..." autocomplete="off" />
           <button type="button" id="btn-batch-create-tag" class="btn btn-sm btn-surface">+ 纳入添加</button>
         </div>
         <p class="muted-text" style="margin:0">点击下方标签切换操作：单击 <strong>+ 批量添加</strong>，再次点击 <strong>− 批量移除</strong>。</p>
-        <div id="batch-tags-picker" class="tag-capsule-wrap"></div>
+        <div id="batch-tags-picker" class="tag-capsule-wrap tag-picker-scroll"></div>
         <div class="modal-footer">
           <span></span>
           <div class="modal-footer-btns">

@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.5.1 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
+   novel_reader v0.5.2 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
    Zero External CDN
    ========================================================= */
 
@@ -562,6 +562,44 @@ body {
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
+}
+
+.tag-total-badge {
+  font-weight: 600;
+  color: var(--ui-accent);
+  margin-left: 2px;
+}
+
+.tag-search-inline-wrap {
+  flex: 1 1 220px;
+  max-width: 340px;
+}
+
+.tag-filter-search-input {
+  width: 100%;
+  padding: 4.5px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+
+.tag-chip-more {
+  border-style: dashed;
+  border-color: var(--ui-accent-border);
+  background: var(--ui-accent-soft);
+  color: var(--ui-accent);
+  font-weight: 600;
+}
+
+.tag-chip-more:hover {
+  border-color: var(--ui-accent);
+  background: var(--ui-accent);
+  color: #ffffff;
+}
+
+.tag-picker-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 2px 0;
 }
 
 .tag-filter-hint {
@@ -1933,6 +1971,27 @@ body {
 .tag-merge-select {
   flex: 1 1 160px;
   background: #ffffff;
+}
+
+.tag-merge-filter-input {
+  flex: 0 1 145px;
+  background: #ffffff;
+}
+
+.tag-manager-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.tag-manager-search {
+  flex: 1 1 200px;
+}
+
+.tag-manager-summary {
+  font-size: 12px;
+  margin: -4px 0 -2px;
 }
 
 .tag-merge-check-wrap {

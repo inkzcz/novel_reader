@@ -441,15 +441,60 @@ class BookRepository:
             )
         return items
 
-    def list_tags(self, q: str = "", simplified: bool = False, opencc_mode: str = "tw2sp") -> list[dict[str, Any]]:
-        q_norm = canonical_tag_key(q)
+    @staticmethod
+    def _compute_active_tag_counts_in_conn(conn: sqlite3.Connection) -> dict[int, int]:
+        """Compute active book_count per tag via covering index scan without full books table join."""
+        total_rows = conn.execute(
+            "SELECT tag_id, COUNT(*) AS cnt FROM book_tags GROUP BY tag_id"
+        ).fetchall()
+        counts: dict[int, int] = {int(r["tag_id"]): int(r["cnt"]) for r in total_rows}
+        if not counts:
+            return counts
+
+        has_inactive = (
+            conn.execute(
+                "SELECT 1 FROM books WHERE is_missing = 1 OR is_excluded = 1 OR file_size <= 0 LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if has_inactive:
+            bad_rows = conn.execute(
+                """
+                SELECT bt.tag_id, COUNT(*) AS bad_cnt
+                FROM books b
+                CROSS JOIN book_tags bt ON bt.book_id = b.id
+                WHERE b.is_missing = 1 OR b.is_excluded = 1 OR b.file_size <= 0
+                GROUP BY bt.tag_id
+                """
+            ).fetchall()
+            for r in bad_rows:
+                tid = int(r["tag_id"])
+                rem = counts.get(tid, 0) - int(r["bad_cnt"])
+                if rem > 0:
+                    counts[tid] = rem
+                else:
+                    counts.pop(tid, None)
+        return counts
+
+    def list_tags(
+        self,
+        q: str = "",
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+        *,
+        sort: str = "popular",
+        limit: int = 0,
+    ) -> list[dict[str, Any]]:
+        q_stripped = q.strip()
+        q_norm = canonical_tag_key(q_stripped)
         params: list[Any] = []
         where_sql = ""
         if q_norm:
             where_sql = "WHERE (t.name_norm LIKE ? OR LOWER(t.name) LIKE LOWER(?))"
-            params.extend([f"%{q_norm}%", f"%{q.strip()}%"])
+            params.extend([f"%{q_norm}%", f"%{q_stripped}%"])
 
         with self.db.session() as conn:
+            active_counts = self._compute_active_tag_counts_in_conn(conn)
             rows = conn.execute(
                 f"""
                 SELECT
@@ -460,28 +505,78 @@ class BookRepository:
                     t.color,
                     t.use_count,
                     t.last_used_at,
-                    t.created_at,
-                    COUNT(CASE WHEN b.is_missing = 0 AND b.is_excluded = 0 AND b.file_size > 0 THEN bt.book_id END) AS book_count
+                    t.created_at
                 FROM tags t
-                LEFT JOIN book_tags bt ON bt.tag_id = t.id
-                LEFT JOIN books b ON b.id = bt.book_id
                 {where_sql}
-                GROUP BY t.id
-                ORDER BY
-                    CASE WHEN t.category = '' THEN 1 ELSE 0 END,
-                    t.category ASC,
-                    book_count DESC,
-                    t.name_norm ASC
                 """,
                 params,
             ).fetchall()
 
         result: list[dict[str, Any]] = []
         for r in rows:
-            item = dict(r)
-            item["display_name"] = to_simplified(item["name"], opencc_mode) if simplified else item["name"]
-            result.append(item)
+            tid = int(r["id"])
+            name = r["name"]
+            result.append(
+                {
+                    "id": tid,
+                    "name": name,
+                    "name_norm": r["name_norm"],
+                    "category": r["category"],
+                    "color": r["color"],
+                    "use_count": int(r["use_count"] or 0),
+                    "last_used_at": r["last_used_at"],
+                    "created_at": r["created_at"],
+                    "book_count": active_counts.get(tid, 0),
+                    "display_name": to_simplified(name, opencc_mode) if simplified else name,
+                }
+            )
+
+        if sort == "name":
+            result.sort(key=lambda x: x["name_norm"])
+        elif sort == "recent":
+            result.sort(key=lambda x: (x["last_used_at"] or "", x["book_count"], x["use_count"]), reverse=True)
+        elif sort == "category":
+            result.sort(
+                key=lambda x: (
+                    0 if x["category"] else 1,
+                    x["category"],
+                    -x["book_count"],
+                    x["name_norm"],
+                )
+            )
+        else:
+            # Default 'popular': highest active book_count first so core tags surface immediately on 5,000+ tag libraries
+            result.sort(
+                key=lambda x: (
+                    -x["book_count"],
+                    -x["use_count"],
+                    0 if x["category"] else 1,
+                    x["name_norm"],
+                )
+            )
+
+        if limit and limit > 0:
+            return result[: max(1, int(limit))]
         return result
+
+    def purge_unused_tags(self) -> int:
+        """Delete tags that are not linked to any active/existing book."""
+        with self.db.session() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM tags
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM book_tags bt
+                    JOIN books b ON b.id = bt.book_id
+                    WHERE bt.tag_id = tags.id
+                      AND b.is_missing = 0
+                      AND b.is_excluded = 0
+                      AND b.file_size > 0
+                )
+                """
+            )
+            return int(cur.rowcount or 0)
 
     def _get_or_create_tag_in_conn(self, conn: sqlite3.Connection, name: str, color: str = "") -> dict[str, Any]:
         normalized_name, category = parse_tag_category(name)
@@ -923,19 +1018,49 @@ class BookRepository:
                 "untagged": int(facet_row["untagged"] or 0),
             }
 
+            has_narrowing_filter = bool(
+                q.strip()
+                or organized != "all"
+                or reading_status in VALID_READING_STATUSES
+                or (ext.strip().lower() not in {"", "all"})
+                or favorite
+                or untagged
+                or min_rating > 0
+                or include_tag_ids
+                or exclude_tag_ids
+                or include_tag_names
+                or exclude_tag_names
+                or include_missing
+                or include_excluded
+            )
+
             tag_counts: dict[int, int] = {}
             if total > 0:
-                tag_count_rows = conn.execute(
-                    f"""
-                    SELECT bt.tag_id, COUNT(*) AS cnt
-                    FROM book_tags bt
-                    JOIN books b ON b.id = bt.book_id
-                    {where_sql}
-                    GROUP BY bt.tag_id
-                    """,
-                    params,
-                ).fetchall()
-                tag_counts = {int(r["tag_id"]): int(r["cnt"]) for r in tag_count_rows}
+                if not has_narrowing_filter:
+                    tag_counts = self._compute_active_tag_counts_in_conn(conn)
+                elif total <= 2500:
+                    tag_count_rows = conn.execute(
+                        f"""
+                        SELECT bt.tag_id, COUNT(*) AS cnt
+                        FROM (SELECT b.id FROM books b {where_sql}) mb
+                        CROSS JOIN book_tags bt ON bt.book_id = mb.id
+                        GROUP BY bt.tag_id
+                        """,
+                        params,
+                    ).fetchall()
+                    tag_counts = {int(r["tag_id"]): int(r["cnt"]) for r in tag_count_rows}
+                else:
+                    tag_count_rows = conn.execute(
+                        f"""
+                        SELECT bt.tag_id, COUNT(*) AS cnt
+                        FROM books b
+                        JOIN book_tags bt ON bt.book_id = b.id
+                        {where_sql}
+                        GROUP BY bt.tag_id
+                        """,
+                        params,
+                    ).fetchall()
+                    tag_counts = {int(r["tag_id"]): int(r["cnt"]) for r in tag_count_rows}
 
             sort_map = {
                 "recent_read": "CASE WHEN b.last_read_at IS NULL THEN 1 ELSE 0 END ASC, b.last_read_at DESC, b.updated_at DESC, b.id DESC",

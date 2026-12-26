@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.5.1 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.5.2 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
@@ -7,6 +7,12 @@
 
   const STORAGE_KEY = "novel_reader_prefs_v5";
   const MAX_STREAM_CHAPTERS = 6;
+  const TAG_BAR_DEFAULT_LIMIT = 48;
+  const TAG_BAR_STEP = 64;
+  const TAG_MANAGER_STEP = 80;
+  const MERGE_TARGET_LIMIT = 120;
+  const MODAL_TAG_DEFAULT_LIMIT = 60;
+  const MODAL_TAG_STEP = 80;
 
   const READER_THEME_META_COLORS = {
     white: "#FFFFFF",
@@ -83,6 +89,19 @@
     tagCounts: null,
     authors: [],
     tags: [],
+    tagById: new Map(),
+    recentSortedTags: [],
+    tagFilterQuery: "",
+    tagBarLimit: TAG_BAR_DEFAULT_LIMIT,
+    tagManagerQuery: "",
+    tagManagerSort: "popular",
+    tagManagerLimit: TAG_MANAGER_STEP,
+    tagManagerFilteredTotal: 0,
+    mergeTargetQuery: "",
+    editTagQuery: "",
+    editTagLimit: MODAL_TAG_DEFAULT_LIMIT,
+    batchTagQuery: "",
+    batchTagLimit: MODAL_TAG_DEFAULT_LIMIT,
     books: [],
     excludeRules: [],
     excludedBookCount: 0,
@@ -136,6 +155,7 @@
       streamObserver: null,
       bookmarks: [],
       authorFilter: "",
+      tagSearchQuery: "",
       menuOpen: false,
       activePanel: null, // 'toc' | 'settings' | 'tags' | 'bookmarks' | null
       pageIndex: 0,
@@ -487,6 +507,20 @@
     }
   }
 
+  function normalizeTagSearchKw(raw) {
+    return String(raw || "")
+      .trim()
+      .replace(/^#+/, "")
+      .replace(/：/g, ":")
+      .replace(/\s+/g, " ")
+      .toLowerCase();
+  }
+
+  function tagMatchesQuery(tag, normKw) {
+    if (!normKw) return true;
+    return (tag._searchKey || "").includes(normKw);
+  }
+
   async function loadTags() {
     try {
       const params = new URLSearchParams({
@@ -494,7 +528,28 @@
         mode: activeOpenccMode(),
       });
       const data = await apiRequest(`/api/tags?${params.toString()}`);
-      state.tags = data.items || [];
+      const items = data.items || [];
+      const byId = new Map();
+      for (let i = 0; i < items.length; i += 1) {
+        const t = items[i];
+        t._searchKey = `${t.name || ""} ${t.display_name || ""} ${t.name_norm || ""}`
+          .toLowerCase()
+          .replace(/：/g, ":");
+        byId.set(t.id, t);
+      }
+      state.tags = items;
+      state.tagById = byId;
+      state.recentSortedTags = [...items].sort((a, b) => {
+        const luA = a.last_used_at || "";
+        const luB = b.last_used_at || "";
+        if (luA !== luB) return luB.localeCompare(luA);
+        return (b.use_count || 0) - (a.use_count || 0);
+      });
+
+      const badgeEl = $("tag-total-badge");
+      if (badgeEl) {
+        badgeEl.textContent = items.length > 0 ? `(${items.length})` : "";
+      }
       renderTagFilterBar();
     } catch (err) {
       showToast(err.message);
@@ -568,6 +623,52 @@
     return `${prefixSymbol ? `<span>${prefixSymbol}</span>` : ""}<span>${escapeHtml(label)}</span>`;
   }
 
+  function getTagDynamicCount(tag) {
+    if (state.tagCounts !== null && state.tagCounts !== undefined) {
+      return state.tagCounts[tag.id] ?? state.tagCounts[String(tag.id)] ?? 0;
+    }
+    return tag.book_count ?? 0;
+  }
+
+  function renderSingleFilterTagChip(tag) {
+    const isInc = state.filters.includeTags.has(tag.id);
+    const isExc = state.filters.excludeTags.has(tag.id);
+    const cls = isInc ? "tag-chip state-include" : isExc ? "tag-chip state-exclude" : "tag-chip";
+    const sym = isInc ? "+ " : isExc ? "− " : "";
+    const dynamicCount = getTagDynamicCount(tag);
+    return `<button type="button" class="${cls}" data-filter-tag-id="${tag.id}" title="单击包含(AND)，再点排除(NOT)">
+      ${formatTagChipHtml(tag, sym)}
+      <small style="opacity:0.72">(${dynamicCount})</small>
+    </button>`;
+  }
+
+  function getFilteredBookshelfTags(normKw) {
+    const pinned = [];
+    const rest = [];
+    const incSet = state.filters.includeTags;
+    const excSet = state.filters.excludeTags;
+
+    for (let i = 0; i < state.tags.length; i += 1) {
+      const tag = state.tags[i];
+      if (incSet.has(tag.id) || excSet.has(tag.id)) {
+        pinned.push(tag);
+        continue;
+      }
+      if (!normKw || tagMatchesQuery(tag, normKw)) {
+        rest.push(tag);
+      }
+    }
+
+    if (hasActiveFilters() && state.tagCounts) {
+      rest.sort((a, b) => {
+        const diff = getTagDynamicCount(b) - getTagDynamicCount(a);
+        if (diff !== 0) return diff;
+        return (b.book_count || 0) - (a.book_count || 0);
+      });
+    }
+    return { pinned, rest };
+  }
+
   function renderTagFilterBar() {
     const wrap = $("tag-filter-list");
     if (!state.tags.length) {
@@ -575,22 +676,42 @@
       return;
     }
 
-    wrap.innerHTML = state.tags
-      .map((tag) => {
-        const isInc = state.filters.includeTags.has(tag.id);
-        const isExc = state.filters.excludeTags.has(tag.id);
-        const cls = isInc ? "tag-chip state-include" : isExc ? "tag-chip state-exclude" : "tag-chip";
-        const sym = isInc ? "+ " : isExc ? "− " : "";
-        const dynamicCount =
-          state.tagCounts !== null && state.tagCounts !== undefined
-            ? state.tagCounts[tag.id] ?? state.tagCounts[String(tag.id)] ?? 0
-            : tag.book_count ?? 0;
-        return `<button type="button" class="${cls}" data-filter-tag-id="${tag.id}" title="单击包含(AND)，再点排除(NOT)">
-          ${formatTagChipHtml(tag, sym)}
-          <small style="opacity:0.72">(${dynamicCount})</small>
-        </button>`;
-      })
-      .join("");
+    const normKw = normalizeTagSearchKw(state.tagFilterQuery);
+    const { pinned, rest } = getFilteredBookshelfTags(normKw);
+    const effectiveLimit = normKw ? Math.max(80, state.tagBarLimit) : state.tagBarLimit;
+    const visibleRest = rest.slice(0, effectiveLimit);
+    const hiddenCount = Math.max(0, rest.length - visibleRest.length);
+
+    if (!pinned.length && !visibleRest.length) {
+      wrap.innerHTML = `<span class="muted-text">未找到包含「${escapeHtml(state.tagFilterQuery.trim())}」的标签</span>`;
+      return;
+    }
+
+    const parts = [];
+    for (let i = 0; i < pinned.length; i += 1) {
+      parts.push(renderSingleFilterTagChip(pinned[i]));
+    }
+    for (let i = 0; i < visibleRest.length; i += 1) {
+      parts.push(renderSingleFilterTagChip(visibleRest[i]));
+    }
+
+    if (hiddenCount > 0) {
+      const nextStep = Math.min(TAG_BAR_STEP, hiddenCount);
+      parts.push(
+        `<button type="button" class="tag-chip tag-chip-more" data-tag-bar-more="1" title="加载更多标签">
+          + 展开更多 (${nextStep} / 剩余 ${hiddenCount})
+        </button>`
+      );
+    }
+    if (!normKw && state.tagBarLimit > TAG_BAR_DEFAULT_LIMIT && rest.length > TAG_BAR_DEFAULT_LIMIT) {
+      parts.push(
+        `<button type="button" class="tag-chip" data-tag-bar-collapse="1" title="收起为常用前 ${TAG_BAR_DEFAULT_LIMIT} 个标签">
+          收起
+        </button>`
+      );
+    }
+
+    wrap.innerHTML = parts.join("");
   }
 
   function renderBookshelf() {
@@ -954,55 +1075,118 @@
   }
 
   function updateTagMergeControls() {
-    const validIds = new Set(state.tags.map((t) => t.id));
     Array.from(state.mergeSourceTagIds).forEach((id) => {
-      if (!validIds.has(id)) state.mergeSourceTagIds.delete(id);
+      if (!state.tagById.has(id)) state.mergeSourceTagIds.delete(id);
     });
 
     const countEl = $("merge-source-count");
     const targetSel = $("select-merge-target");
     const mergeBtn = $("btn-merge-tags");
+    const clearSrcBtn = $("btn-clear-merge-sources");
     const mergePanel = $("tag-merge-panel");
     if (!countEl || !targetSel || !mergeBtn || !mergePanel) return;
 
     mergePanel.classList.toggle("hidden", state.tags.length < 2);
     countEl.textContent = String(state.mergeSourceTagIds.size);
+    if (clearSrcBtn) {
+      clearSrcBtn.classList.toggle("hidden", state.mergeSourceTagIds.size === 0);
+    }
 
     const prevTarget = Number(targetSel.value) || 0;
-    const candidateTargets = state.tags.filter((t) => !state.mergeSourceTagIds.has(t.id));
+    const normTargetKw = normalizeTagSearchKw(state.mergeTargetQuery);
+    const matchedTargets = [];
+
+    if (prevTarget > 0 && !state.mergeSourceTagIds.has(prevTarget) && state.tagById.has(prevTarget)) {
+      matchedTargets.push(state.tagById.get(prevTarget));
+    }
+
+    for (let i = 0; i < state.tags.length && matchedTargets.length < MERGE_TARGET_LIMIT; i += 1) {
+      const t = state.tags[i];
+      if (t.id === prevTarget || state.mergeSourceTagIds.has(t.id)) continue;
+      if (!normTargetKw || tagMatchesQuery(t, normTargetKw)) {
+        matchedTargets.push(t);
+      }
+    }
+
+    const moreHint =
+      state.tags.length > MERGE_TARGET_LIMIT && !normTargetKw
+        ? `（显示前 ${matchedTargets.length} 个常用标签，可在左侧输入关键词搜索目标）`
+        : "";
+
     targetSel.innerHTML =
-      '<option value="">选择目标标签...</option>' +
-      candidateTargets
+      `<option value="">选择目标标签...${moreHint}</option>` +
+      matchedTargets
         .map(
           (t) =>
-            `<option value="${t.id}" ${t.id === prevTarget ? "selected" : ""}>${escapeHtml(t.name)} (${
-              t.book_count ?? 0
-            })</option>`
+            `<option value="${t.id}" ${t.id === prevTarget ? "selected" : ""}>${escapeHtml(
+              t.display_name || t.name
+            )} (${t.book_count ?? 0})</option>`
         )
         .join("");
+
+    if (!normTargetKw && matchedTargets.length === 0) {
+      targetSel.value = "";
+    } else if (normTargetKw && matchedTargets.length === 1 && prevTarget <= 0) {
+      targetSel.value = String(matchedTargets[0].id);
+    }
 
     const selectedTarget = Number(targetSel.value) || 0;
     mergeBtn.disabled = state.mergeSourceTagIds.size === 0 || selectedTarget <= 0;
   }
 
+  function getFilteredTagManagerItems() {
+    const normKw = normalizeTagSearchKw(state.tagManagerQuery);
+    const sortMode = state.tagManagerSort || "popular";
+
+    let list = state.tags.filter((t) => {
+      if (sortMode === "zero" && (t.book_count || 0) > 0) return false;
+      return !normKw || tagMatchesQuery(t, normKw);
+    });
+
+    if (sortMode === "name") {
+      list = [...list].sort((a, b) => (a.name_norm || "").localeCompare(b.name_norm || ""));
+    } else if (sortMode === "recent") {
+      list = [...list].sort((a, b) => (b.last_used_at || "").localeCompare(a.last_used_at || ""));
+    }
+    return list;
+  }
+
   function renderTagManagerModal() {
     const listEl = $("tag-manager-list");
+    const summaryEl = $("tag-manager-summary");
     updateTagMergeControls();
 
     if (!state.tags.length) {
+      if (summaryEl) summaryEl.textContent = "";
       listEl.innerHTML = '<p class="muted-text">当前尚无标签，可在上方输入框创建（大小写自动合并，如 题材:科幻）。</p>';
       return;
     }
 
-    listEl.innerHTML = state.tags
+    const filtered = getFilteredTagManagerItems();
+    state.tagManagerFilteredTotal = filtered.length;
+    const visible = filtered.slice(0, state.tagManagerLimit);
+    const remaining = Math.max(0, filtered.length - visible.length);
+
+    if (summaryEl) {
+      const zeroTotal = state.tags.reduce((acc, t) => acc + ((t.book_count || 0) === 0 ? 1 : 0), 0);
+      summaryEl.textContent = `当前匹配 ${filtered.length} 个（已渲染 ${visible.length} 个 / 全库共 ${state.tags.length} 个标签，其中 0 册空标签 ${zeroTotal} 个）`;
+    }
+
+    if (!visible.length) {
+      listEl.innerHTML = '<p class="muted-text">未找到匹配的标签，请尝试更换搜索词或排序筛选条件。</p>';
+      return;
+    }
+
+    const rowsHtml = visible
       .map((t) => {
         const checked = state.mergeSourceTagIds.has(t.id) ? "checked" : "";
+        const label = t.display_name && t.display_name !== t.name ? `${t.name} (${t.display_name})` : t.name;
         return `
         <div class="tag-manager-item">
           <label class="tag-merge-check-wrap">
             <input type="checkbox" class="batch-checkbox" style="margin-top:0" data-merge-src-tag="${t.id}" ${checked} />
             <span>
-              <strong>${escapeHtml(t.name)}</strong>
+              <strong>${escapeHtml(label)}</strong>
               <span class="muted-text">（关联 ${t.book_count ?? 0} 册）</span>
             </span>
           </label>
@@ -1013,6 +1197,15 @@
         </div>`;
       })
       .join("");
+
+    const loadMoreHtml =
+      remaining > 0
+        ? `<button type="button" class="btn btn-surface btn-sm" data-tag-mgr-more="1" style="margin-top:4px;align-self:center;">
+            加载更多标签（剩余 ${remaining} 个）
+          </button>`
+        : "";
+
+    listEl.innerHTML = rowsHtml + loadMoreHtml;
   }
 
   function openEditBookModal(bookId) {
@@ -1028,6 +1221,8 @@
     $("edit-book-favorite").checked = Boolean(book.is_favorite);
     $("edit-book-filepath").textContent = book.rel_path;
     $("edit-book-quick-tag").value = "";
+    state.editTagQuery = "";
+    state.editTagLimit = MODAL_TAG_DEFAULT_LIMIT;
 
     state.editModalSelectedTags = new Set((book.tags || []).map((t) => t.id));
     renderEditBookTagsPicker();
@@ -1040,14 +1235,43 @@
       wrap.innerHTML = '<span class="muted-text">暂无可选标签，可在上方输入新建</span>';
       return;
     }
-    wrap.innerHTML = state.tags
-      .map((t) => {
-        const active = state.editModalSelectedTags.has(t.id);
-        return `<button type="button" class="tag-chip ${active ? "state-include" : ""}" data-edit-pick-tag="${t.id}">
-          ${formatTagChipHtml(t, active ? "✓ " : "")}
-        </button>`;
-      })
-      .join("");
+
+    const normKw = normalizeTagSearchKw(state.editTagQuery);
+    const selectedChips = [];
+    const candidateTags = [];
+
+    for (let i = 0; i < state.tags.length; i += 1) {
+      const t = state.tags[i];
+      if (state.editModalSelectedTags.has(t.id)) {
+        selectedChips.push(
+          `<button type="button" class="tag-chip state-include" data-edit-pick-tag="${t.id}">
+            ${formatTagChipHtml(t, "✓ ")}
+          </button>`
+        );
+      } else if (!normKw || tagMatchesQuery(t, normKw)) {
+        candidateTags.push(t);
+      }
+    }
+
+    const visibleCandidates = candidateTags.slice(0, state.editTagLimit);
+    const remaining = Math.max(0, candidateTags.length - visibleCandidates.length);
+    const candidateHtml = visibleCandidates.map(
+      (t) =>
+        `<button type="button" class="tag-chip" data-edit-pick-tag="${t.id}">
+          ${formatTagChipHtml(t)}
+        </button>`
+    );
+
+    if (remaining > 0) {
+      candidateHtml.push(
+        `<button type="button" class="tag-chip tag-chip-more" data-edit-tags-more="1">+ 更多 (${remaining})</button>`
+      );
+    }
+
+    const combined = [...selectedChips, ...candidateHtml];
+    wrap.innerHTML = combined.length
+      ? combined.join("")
+      : '<span class="muted-text">无匹配已有标签，点击右侧「+ 添加」可直接新建</span>';
   }
 
   function openBatchTagsModal() {
@@ -1056,6 +1280,8 @@
       return;
     }
     state.batchTagOps.clear();
+    state.batchTagQuery = "";
+    state.batchTagLimit = MODAL_TAG_DEFAULT_LIMIT;
     $("batch-new-tag-input").value = "";
     renderBatchTagsPicker();
     openModal("modal-batch-tags");
@@ -1067,16 +1293,45 @@
       wrap.innerHTML = '<span class="muted-text">暂无标签，可在上方直接输入创建并纳入批量添加</span>';
       return;
     }
-    wrap.innerHTML = state.tags
-      .map((t) => {
-        const op = state.batchTagOps.get(t.id);
-        const cls = op === "add" ? "tag-chip state-include" : op === "remove" ? "tag-chip state-exclude" : "tag-chip";
-        const sym = op === "add" ? "+ " : op === "remove" ? "− " : "";
-        return `<button type="button" class="${cls}" data-batch-op-tag="${t.id}">
-          ${formatTagChipHtml(t, sym)}
-        </button>`;
-      })
-      .join("");
+
+    const normKw = normalizeTagSearchKw(state.batchTagQuery);
+    const activeChips = [];
+    const candidateTags = [];
+
+    for (let i = 0; i < state.tags.length; i += 1) {
+      const t = state.tags[i];
+      const op = state.batchTagOps.get(t.id);
+      if (op) {
+        const cls = op === "add" ? "tag-chip state-include" : "tag-chip state-exclude";
+        const sym = op === "add" ? "+ " : "− ";
+        activeChips.push(
+          `<button type="button" class="${cls}" data-batch-op-tag="${t.id}">
+            ${formatTagChipHtml(t, sym)}
+          </button>`
+        );
+      } else if (!normKw || tagMatchesQuery(t, normKw)) {
+        candidateTags.push(t);
+      }
+    }
+
+    const visibleCandidates = candidateTags.slice(0, state.batchTagLimit);
+    const remaining = Math.max(0, candidateTags.length - visibleCandidates.length);
+    const candidateHtml = visibleCandidates.map(
+      (t) =>
+        `<button type="button" class="tag-chip" data-batch-op-tag="${t.id}">
+          ${formatTagChipHtml(t)}
+        </button>`
+    );
+    if (remaining > 0) {
+      candidateHtml.push(
+        `<button type="button" class="tag-chip tag-chip-more" data-batch-tags-more="1">+ 更多 (${remaining})</button>`
+      );
+    }
+
+    const combined = [...activeChips, ...candidateHtml];
+    wrap.innerHTML = combined.length
+      ? combined.join("")
+      : '<span class="muted-text">无匹配已有标签，点击右侧「+ 纳入添加」可直接创建</span>';
   }
 
   // =========================================================
@@ -1228,7 +1483,12 @@
           .join("")
       : '<span class="muted-text">暂未打标</span>';
 
-    const candidateQuickTags = state.tags.filter((t) => !attachedIds.has(t.id)).slice(0, 6);
+    const candidateQuickTags = [];
+    for (let i = 0; i < state.tags.length && candidateQuickTags.length < 6; i += 1) {
+      if (!attachedIds.has(state.tags[i].id)) {
+        candidateQuickTags.push(state.tags[i]);
+      }
+    }
     const quickPickHtml = candidateQuickTags
       .map(
         (t) =>
@@ -2164,6 +2424,8 @@
       });
     } else if (panelName === "tags") {
       state.reader.authorFilter = "";
+      state.reader.tagSearchQuery = "";
+      if ($("input-reader-new-tag")) $("input-reader-new-tag").value = "";
       loadAuthors();
       renderReaderBookControls(true);
     } else if (panelName === "bookmarks") {
@@ -2298,6 +2560,40 @@
     }
   }
 
+  function renderReaderQuickTagCandidates() {
+    const book = state.reader.book;
+    if (!book) return;
+    const currentIds = new Set((book.tags || []).map((t) => t.id));
+    const normKw = normalizeTagSearchKw(state.reader.tagSearchQuery);
+    const labelEl = $("label-reader-recent-tags");
+    if (labelEl) {
+      labelEl.textContent = normKw ? "搜索匹配的已有标签（点击切换）：" : "常用 / 最近标签（点击切换）：";
+    }
+
+    const sourceList = normKw ? state.tags : state.recentSortedTags;
+    const picked = [];
+    const maxItems = normKw ? 28 : 20;
+    for (let i = 0; i < sourceList.length && picked.length < maxItems; i += 1) {
+      const t = sourceList[i];
+      if (!normKw || tagMatchesQuery(t, normKw)) {
+        picked.push(t);
+      }
+    }
+
+    $("reader-recent-tags").innerHTML = picked.length
+      ? picked
+          .map((t) => {
+            const attached = currentIds.has(t.id);
+            return `<button type="button" class="tag-chip ${attached ? "state-include" : ""}" data-toggle-reader-tag="${t.id}">
+              ${formatTagChipHtml(t, attached ? "✓ " : "+ ")}
+            </button>`;
+          })
+          .join("")
+      : normKw
+        ? '<span class="c-label">未找到匹配已有标签，点击上方「+ 打标」可直接新建并关联</span>'
+        : '<span class="c-label">暂无历史标签</span>';
+  }
+
   function renderReaderBookControls(forceSyncAuthorInput = false) {
     const book = state.reader.book;
     if (!book) return;
@@ -2328,7 +2624,6 @@
       .join("");
 
     const currentTags = book.tags || [];
-    const currentIds = new Set(currentTags.map((t) => t.id));
     $("reader-current-tags").innerHTML = currentTags.length
       ? currentTags
           .map(
@@ -2340,24 +2635,7 @@
           .join("")
       : '<span class="c-label">暂无关联标签</span>';
 
-    const sortedTags = [...state.tags].sort((a, b) => {
-      const luA = a.last_used_at || "";
-      const luB = b.last_used_at || "";
-      if (luA !== luB) return luB.localeCompare(luA);
-      return (b.use_count || 0) - (a.use_count || 0);
-    });
-
-    $("reader-recent-tags").innerHTML = sortedTags.length
-      ? sortedTags
-          .slice(0, 20)
-          .map((t) => {
-            const attached = currentIds.has(t.id);
-            return `<button type="button" class="tag-chip ${attached ? "state-include" : ""}" data-toggle-reader-tag="${t.id}">
-              ${formatTagChipHtml(t, attached ? "✓ " : "+ ")}
-            </button>`;
-          })
-          .join("")
-      : '<span class="c-label">暂无历史标签</span>';
+    renderReaderQuickTagCandidates();
 
     $("tab-bookmark-count").textContent = state.reader.bookmarks.length
       ? `(${state.reader.bookmarks.length})`
@@ -2699,7 +2977,45 @@
       loadBooks();
     });
 
+    // Bookshelf inline Tag Search & Windowed Tag Filter List
+    $("tag-filter-search-input").addEventListener("input", (e) => {
+      state.tagFilterQuery = e.target.value;
+      state.tagBarLimit = TAG_BAR_DEFAULT_LIMIT;
+      renderTagFilterBar();
+    });
+
+    $("tag-filter-search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const normKw = normalizeTagSearchKw(state.tagFilterQuery);
+        if (!normKw) return;
+        const { rest } = getFilteredBookshelfTags(normKw);
+        if (rest.length > 0) {
+          const topTag = rest[0];
+          state.filters.excludeTags.delete(topTag.id);
+          state.filters.includeTags.add(topTag.id);
+          state.tagFilterQuery = "";
+          $("tag-filter-search-input").value = "";
+          renderTagFilterBar();
+          state.page = 1;
+          loadBooks();
+        }
+      }
+    });
+
     $("tag-filter-list").addEventListener("click", (e) => {
+      const moreBtn = e.target.closest("[data-tag-bar-more]");
+      if (moreBtn) {
+        state.tagBarLimit += TAG_BAR_STEP;
+        renderTagFilterBar();
+        return;
+      }
+      const collapseBtn = e.target.closest("[data-tag-bar-collapse]");
+      if (collapseBtn) {
+        state.tagBarLimit = TAG_BAR_DEFAULT_LIMIT;
+        renderTagFilterBar();
+        return;
+      }
       const chip = e.target.closest("[data-filter-tag-id]");
       if (!chip) return;
       const tid = Number(chip.dataset.filterTagId);
@@ -2726,8 +3042,11 @@
       state.filters.minRating = 0;
       state.filters.includeTags.clear();
       state.filters.excludeTags.clear();
+      state.tagFilterQuery = "";
+      state.tagBarLimit = TAG_BAR_DEFAULT_LIMIT;
 
       $("search-input").value = "";
+      $("tag-filter-search-input").value = "";
       $("btn-clear-search").classList.add("hidden");
       $("filter-rating-select").value = "0";
       $("filter-favorite-btn").classList.remove("active");
@@ -2882,6 +3201,12 @@
 
     $("btn-batch-tags-modal").addEventListener("click", openBatchTagsModal);
 
+    $("batch-new-tag-input").addEventListener("input", (e) => {
+      state.batchTagQuery = e.target.value;
+      state.batchTagLimit = MODAL_TAG_DEFAULT_LIMIT;
+      renderBatchTagsPicker();
+    });
+
     $("btn-batch-create-tag").addEventListener("click", async () => {
       const input = $("batch-new-tag-input");
       const name = input.value.trim();
@@ -2889,6 +3214,7 @@
       try {
         const res = await apiRequest("/api/tags", { method: "POST", body: { name } });
         input.value = "";
+        state.batchTagQuery = "";
         await loadTags();
         state.batchTagOps.set(res.tag.id, "add");
         renderBatchTagsPicker();
@@ -2898,6 +3224,11 @@
     });
 
     $("batch-tags-picker").addEventListener("click", (e) => {
+      if (e.target.closest("[data-batch-tags-more]")) {
+        state.batchTagLimit += MODAL_TAG_STEP;
+        renderBatchTagsPicker();
+        return;
+      }
       const chip = e.target.closest("[data-batch-op-tag]");
       if (!chip) return;
       const tid = Number(chip.dataset.batchOpTag);
@@ -3074,12 +3405,91 @@
       if (bid) openQuickExcludeModal(bid);
     });
 
-    // Tag Manager Modal
+    // Tag Manager Modal (with Tag Search, Windowed Infinite Scroll, Merge Target Filter & Unused Cleanup)
     $("btn-open-tag-manager").addEventListener("click", () => {
       state.mergeSourceTagIds.clear();
+      state.tagManagerQuery = "";
+      state.tagManagerSort = "popular";
+      state.tagManagerLimit = TAG_MANAGER_STEP;
+      state.mergeTargetQuery = "";
+      $("input-tag-manager-search").value = "";
+      $("select-tag-manager-sort").value = "popular";
+      $("input-merge-target-filter").value = "";
       renderTagManagerModal();
       openModal("modal-tag-manager");
     });
+
+    $("input-tag-manager-search").addEventListener("input", (e) => {
+      state.tagManagerQuery = e.target.value;
+      state.tagManagerLimit = TAG_MANAGER_STEP;
+      renderTagManagerModal();
+    });
+
+    $("select-tag-manager-sort").addEventListener("change", (e) => {
+      state.tagManagerSort = e.target.value;
+      state.tagManagerLimit = TAG_MANAGER_STEP;
+      renderTagManagerModal();
+    });
+
+    $("input-merge-target-filter").addEventListener("input", (e) => {
+      state.mergeTargetQuery = e.target.value;
+      updateTagMergeControls();
+    });
+
+    $("btn-clear-merge-sources").addEventListener("click", () => {
+      state.mergeSourceTagIds.clear();
+      renderTagManagerModal();
+    });
+
+    $("btn-select-visible-tags").addEventListener("click", () => {
+      const filtered = getFilteredTagManagerItems();
+      const targetId = Number($("select-merge-target").value) || 0;
+      let addedCount = 0;
+      for (let i = 0; i < filtered.length && addedCount < 50; i += 1) {
+        if (filtered[i].id !== targetId) {
+          state.mergeSourceTagIds.add(filtered[i].id);
+          addedCount += 1;
+        }
+      }
+      renderTagManagerModal();
+      if (addedCount > 0) {
+        showToast(`已勾选当前列表前 ${addedCount} 个标签作为合并源`);
+      }
+    });
+
+    $("btn-purge-unused-tags").addEventListener("click", async () => {
+      const zeroCount = state.tags.reduce((acc, t) => acc + ((t.book_count || 0) === 0 ? 1 : 0), 0);
+      if (zeroCount === 0) {
+        showToast("当前没有关联 0 册书目的空标签");
+        return;
+      }
+      if (!window.confirm(`确定清理全部 ${zeroCount} 个未关联任何有效书目的空标签吗？（不影响原始小说文件）`)) {
+        return;
+      }
+      try {
+        const res = await apiRequest("/api/tags/unused", { method: "DELETE" });
+        state.mergeSourceTagIds.clear();
+        applyStatsToDom(res.stats);
+        await Promise.all([loadTags(), loadBooks()]);
+        renderTagManagerModal();
+        showToast(`已清理 ${res.removed} 个空标签`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("tag-manager-list").addEventListener(
+      "scroll",
+      () => {
+        const listEl = $("tag-manager-list");
+        if (state.tagManagerLimit >= state.tagManagerFilteredTotal) return;
+        if (listEl.scrollHeight - (listEl.scrollTop + listEl.clientHeight) < 160) {
+          state.tagManagerLimit += TAG_MANAGER_STEP;
+          renderTagManagerModal();
+        }
+      },
+      { passive: true }
+    );
 
     $("select-merge-target").addEventListener("change", () => {
       updateTagMergeControls();
@@ -3090,7 +3500,7 @@
       const targetId = Number($("select-merge-target").value) || 0;
       if (!sourceIds.length || targetId <= 0) return;
 
-      const targetTag = state.tags.find((t) => t.id === targetId);
+      const targetTag = state.tagById.get(targetId);
       const targetName = targetTag ? targetTag.name : `#${targetId}`;
       if (
         !window.confirm(
@@ -3167,6 +3577,11 @@
     });
 
     $("tag-manager-list").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-tag-mgr-more]")) {
+        state.tagManagerLimit += TAG_MANAGER_STEP;
+        renderTagManagerModal();
+        return;
+      }
       const renameBtn = e.target.closest("[data-rename-tag]");
       if (renameBtn) {
         const tid = Number(renameBtn.dataset.renameTag);
@@ -3206,7 +3621,18 @@
     });
 
     // Edit Book Modal
+    $("edit-book-quick-tag").addEventListener("input", (e) => {
+      state.editTagQuery = e.target.value;
+      state.editTagLimit = MODAL_TAG_DEFAULT_LIMIT;
+      renderEditBookTagsPicker();
+    });
+
     $("edit-book-tags-picker").addEventListener("click", (e) => {
+      if (e.target.closest("[data-edit-tags-more]")) {
+        state.editTagLimit += MODAL_TAG_STEP;
+        renderEditBookTagsPicker();
+        return;
+      }
       const chip = e.target.closest("[data-edit-pick-tag]");
       if (!chip) return;
       const tid = Number(chip.dataset.editPickTag);
@@ -3222,6 +3648,7 @@
       try {
         const res = await apiRequest("/api/tags", { method: "POST", body: { name } });
         input.value = "";
+        state.editTagQuery = "";
         await loadTags();
         state.editModalSelectedTags.add(res.tag.id);
         renderEditBookTagsPicker();
@@ -3567,6 +3994,11 @@
       await saveReaderBookAuthor(chip.dataset.pickReaderAuthor || "");
     });
 
+    $("input-reader-new-tag").addEventListener("input", (e) => {
+      state.reader.tagSearchQuery = e.target.value;
+      renderReaderQuickTagCandidates();
+    });
+
     $("form-reader-new-tag").addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!state.reader.book) return;
@@ -3579,6 +4011,7 @@
           body: { name },
         });
         input.value = "";
+        state.reader.tagSearchQuery = "";
         syncUpdatedBookInState(res.book);
         await loadTags();
         renderReaderBookControls();
