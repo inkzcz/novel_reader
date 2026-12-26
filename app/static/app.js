@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.5.0 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.5.1 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
@@ -81,6 +81,7 @@
     stats: null,
     facets: null,
     tagCounts: null,
+    authors: [],
     tags: [],
     books: [],
     excludeRules: [],
@@ -134,6 +135,7 @@
       loadingPrevChapter: false,
       streamObserver: null,
       bookmarks: [],
+      authorFilter: "",
       menuOpen: false,
       activePanel: null, // 'toc' | 'settings' | 'tags' | 'bookmarks' | null
       pageIndex: 0,
@@ -291,7 +293,7 @@
   // Bookshelf Data, Non-Blocking Scan Polling & Rendering
   // =========================================================
   async function refreshAllBookshelfData() {
-    await Promise.all([loadStats(), loadTags(), loadBooks()]);
+    await Promise.all([loadStats(), loadTags(), loadAuthors(), loadBooks()]);
   }
 
   function syncSummaryBadge() {
@@ -451,13 +453,38 @@
           clearInterval(state.scanPollTimer);
           state.scanPollTimer = null;
           state.page = 1;
-          await Promise.all([loadTags(), loadBooks()]);
+          await Promise.all([loadTags(), loadAuthors(), loadBooks()]);
         }
       } catch (_err) {
         clearInterval(state.scanPollTimer);
         state.scanPollTimer = null;
       }
     }, 350);
+  }
+
+  function renderExistingAuthorsDatalist() {
+    const dl = $("datalist-existing-authors");
+    if (!dl) return;
+    dl.innerHTML = state.authors
+      .map((a) => `<option value="${escapeHtml(a.name)}">${escapeHtml(a.display_name || a.name)} (${a.book_count}册)</option>`)
+      .join("");
+  }
+
+  async function loadAuthors() {
+    try {
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const data = await apiRequest(`/api/authors?${params.toString()}`);
+      state.authors = data.items || [];
+      renderExistingAuthorsDatalist();
+      if (state.reader.active && state.reader.book) {
+        renderReaderAuthorControls(false);
+      }
+    } catch (_err) {
+      // Non-critical helper list
+    }
   }
 
   async function loadTags() {
@@ -1349,8 +1376,12 @@
       state.reader.book = tocData.book;
       state.reader.chapters = tocData.chapters || [];
       state.reader.bookmarks = tocData.bookmarks || [];
+      state.reader.authorFilter = "";
       state.reader.menuOpen = false;
       state.reader.activePanel = null;
+      if (!state.authors.length) {
+        loadAuthors();
+      }
 
       if (!window.history.state || window.history.state.novelReaderView !== "reader") {
         window.history.pushState({ novelReaderView: "reader", bookId, openedFrom }, "", "#reader");
@@ -1425,8 +1456,30 @@
     }
   }
 
+  function formatReaderBookCaption() {
+    if (!state.reader.book) return "";
+    const title = state.reader.book.display_title || state.reader.book.title || "";
+    const author = state.reader.book.display_author || state.reader.book.author || "";
+    return author ? `${title} · ${author}` : title;
+  }
+
+  function refreshReaderBookHeaderCaptions() {
+    if (!state.reader.book) return;
+    const bookCaption = formatReaderBookCaption();
+    $("callout-book-title").textContent = bookCaption;
+    const scroller = $("reader-scroll-container");
+    if (scroller) {
+      scroller.querySelectorAll(".chapter-book-caption").forEach((el) => {
+        el.textContent = bookCaption;
+      });
+    }
+    if (state.reader.chapterData) {
+      $("paged-top-caption").textContent = `${bookCaption} · ${state.reader.chapterData.title}`;
+    }
+  }
+
   function buildChapterBlockHtml(chData, isAppended = false) {
-    const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
+    const bookCaption = formatReaderBookCaption();
     const totalCh = Math.max(1, chData.chapter_count || state.reader.chapters.length);
     const paragraphsHtml = (chData.paragraphs || [])
       .map((p, idx) => `<p data-ch-idx="${chData.index}" data-p-idx="${idx}">${escapeHtml(p)}</p>`)
@@ -1434,7 +1487,7 @@
 
     const topMetaHtml = isAppended
       ? `<span class="chapter-divider-pill">连读下一章 · 第 ${chData.index + 1} / ${totalCh} 章</span>`
-      : `<p class="chapter-book-caption">${escapeHtml(bookTitle)}</p>`;
+      : `<p class="chapter-book-caption">${escapeHtml(bookCaption)}</p>`;
 
     return `
       <section class="chapter-block" data-chapter-block="${chData.index}">
@@ -1449,12 +1502,12 @@
   }
 
   function renderPagedChapterDom(chData) {
-    const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
+    const bookCaption = formatReaderBookCaption();
     const paragraphsHtml = (chData.paragraphs || [])
       .map((p, idx) => `<p data-ch-idx="${chData.index}" data-p-idx="${idx}">${escapeHtml(p)}</p>`)
       .join("");
 
-    $("paged-top-caption").textContent = `${bookTitle} · ${chData.title}`;
+    $("paged-top-caption").textContent = `${bookCaption} · ${chData.title}`;
     $("paged-columns").innerHTML =
       `<h2 class="paged-chapter-title">${escapeHtml(chData.title)}</h2>` +
       (paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>');
@@ -1635,8 +1688,7 @@
     if (chData && activeIdx !== state.reader.chapterIndex) {
       state.reader.chapterIndex = activeIdx;
       state.reader.chapterData = chData;
-      const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
-      $("callout-book-title").textContent = bookTitle;
+      $("callout-book-title").textContent = formatReaderBookCaption();
       $("callout-chapter-title").textContent = chData.title;
       $("strip-chapter-name").textContent = chData.title;
       renderTocList();
@@ -1673,10 +1725,9 @@
       state.reader.loadingNextChapter = false;
       state.reader.loadingPrevChapter = false;
 
-      const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
       $("reader-scroll-stream").innerHTML = buildChapterBlockHtml(chData, false);
       renderPagedChapterDom(chData);
-      $("callout-book-title").textContent = bookTitle;
+      $("callout-book-title").textContent = formatReaderBookCaption();
       $("callout-chapter-title").textContent = chData.title;
       $("strip-chapter-name").textContent = chData.title;
 
@@ -2112,7 +2163,9 @@
         if (activeEl) activeEl.scrollIntoView({ block: "center" });
       });
     } else if (panelName === "tags") {
-      renderReaderBookControls();
+      state.reader.authorFilter = "";
+      loadAuthors();
+      renderReaderBookControls(true);
     } else if (panelName === "bookmarks") {
       renderBookmarksList();
       syncBookmarkToggleVisualState();
@@ -2140,9 +2193,116 @@
       .join("");
   }
 
-  function renderReaderBookControls() {
+  function renderReaderAuthorControls(forceSyncInput = false) {
     const book = state.reader.book;
     if (!book) return;
+
+    const authorInput = $("input-reader-author");
+    const authorSelect = $("select-reader-author");
+    const clearBtn = $("btn-reader-clear-author");
+    const wrapEl = $("reader-existing-authors-wrap");
+    const chipsEl = $("reader-existing-authors");
+    if (!authorInput || !authorSelect || !clearBtn || !wrapEl || !chipsEl) return;
+
+    const currentRawAuthor = (book.author || "").trim();
+    const currentDisplayAuthor = (book.display_author || book.author || "").trim();
+    const currentNorm = normalizeTagKeyClient(currentRawAuthor);
+
+    if (forceSyncInput || document.activeElement !== authorInput) {
+      authorInput.value = currentDisplayAuthor;
+    }
+    clearBtn.classList.toggle("hidden", !currentRawAuthor);
+
+    const hasAuthors = state.authors.length > 0;
+    authorSelect.classList.toggle("hidden", !hasAuthors);
+    if (hasAuthors) {
+      authorSelect.innerHTML =
+        `<option value="">已有作者 (${state.authors.length})...</option>` +
+        state.authors
+          .map((a) => {
+            const label = a.display_name || a.name;
+            const isCurr =
+              currentNorm !== "" &&
+              (normalizeTagKeyClient(a.name) === currentNorm || normalizeTagKeyClient(label) === currentNorm);
+            return `<option value="${escapeHtml(a.name)}" ${isCurr ? "selected" : ""}>${escapeHtml(label)} (${
+              a.book_count
+            })</option>`;
+          })
+          .join("");
+    }
+
+    if (!hasAuthors) {
+      wrapEl.classList.add("hidden");
+      chipsEl.innerHTML = "";
+      return;
+    }
+
+    const filterKw = normalizeTagKeyClient(state.reader.authorFilter);
+    const filteredAuthors = filterKw
+      ? state.authors.filter(
+          (a) =>
+            normalizeTagKeyClient(a.name).includes(filterKw) ||
+            normalizeTagKeyClient(a.display_name || "").includes(filterKw) ||
+            (a.author_norm || "").includes(filterKw)
+        )
+      : state.authors;
+
+    const visibleAuthors = filteredAuthors.slice(0, 16);
+    if (!visibleAuthors.length) {
+      wrapEl.classList.add("hidden");
+      chipsEl.innerHTML = "";
+      return;
+    }
+
+    wrapEl.classList.remove("hidden");
+    chipsEl.innerHTML = visibleAuthors
+      .map((a) => {
+        const label = a.display_name || a.name;
+        const isCurr =
+          currentNorm !== "" &&
+          (normalizeTagKeyClient(a.name) === currentNorm || normalizeTagKeyClient(label) === currentNorm);
+        return `<button type="button" class="tag-chip ${isCurr ? "state-include" : ""}" data-pick-reader-author="${escapeHtml(
+          a.name
+        )}" title="点击将本书作者设为 ${escapeHtml(label)}">
+          <span>${isCurr ? "✓ " : ""}${escapeHtml(label)}</span>
+          <small style="opacity:0.68">(${a.book_count})</small>
+        </button>`;
+      })
+      .join("");
+  }
+
+  async function saveReaderBookAuthor(nextAuthorRaw) {
+    if (!state.reader.book) return;
+    const cleaned = String(nextAuthorRaw ?? "").trim();
+    try {
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const res = await apiRequest(`/api/books/${state.reader.book.id}?${params.toString()}`, {
+        method: "PATCH",
+        body: { author: cleaned },
+      });
+      state.reader.authorFilter = "";
+      syncUpdatedBookInState(res.book);
+      refreshReaderBookHeaderCaptions();
+      await loadAuthors();
+      renderReaderAuthorControls(true);
+      showToast(
+        cleaned
+          ? `作者已设为「${res.book.display_author || res.book.author}」`
+          : "已清空当前书目作者"
+      );
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function renderReaderBookControls(forceSyncAuthorInput = false) {
+    const book = state.reader.book;
+    if (!book) return;
+
+    renderReaderAuthorControls(forceSyncAuthorInput);
 
     const orgText = book.organized ? "✓ 已整理" : "待整理";
     ["btn-callout-organized", "btn-panel-organized"].forEach((id) => {
@@ -2273,11 +2433,12 @@
       renderBookmarksList();
       await loadReaderChapter(state.reader.chapterIndex, { targetRatio: currentRatio });
       loadTags();
+      loadAuthors();
     } else if (state.roam.active) {
-      await loadTags();
+      await Promise.all([loadTags(), loadAuthors()]);
       await fetchAndAppendRoamBatch(true);
     } else {
-      await Promise.all([loadTags(), loadBooks()]);
+      await Promise.all([loadTags(), loadAuthors(), loadBooks()]);
     }
   }
 
@@ -3376,6 +3537,34 @@
       } catch (err) {
         showToast(err.message);
       }
+    });
+
+    $("form-reader-author").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state.reader.book) return;
+      await saveReaderBookAuthor($("input-reader-author").value);
+    });
+
+    $("input-reader-author").addEventListener("input", (e) => {
+      state.reader.authorFilter = e.target.value;
+      renderReaderAuthorControls(false);
+    });
+
+    $("select-reader-author").addEventListener("change", async (e) => {
+      const picked = e.target.value;
+      if (!picked || !state.reader.book) return;
+      await saveReaderBookAuthor(picked);
+    });
+
+    $("btn-reader-clear-author").addEventListener("click", async () => {
+      if (!state.reader.book) return;
+      await saveReaderBookAuthor("");
+    });
+
+    $("reader-existing-authors").addEventListener("click", async (e) => {
+      const chip = e.target.closest("[data-pick-reader-author]");
+      if (!chip || !state.reader.book) return;
+      await saveReaderBookAuthor(chip.dataset.pickReaderAuthor || "");
     });
 
     $("form-reader-new-tag").addEventListener("submit", async (e) => {

@@ -1,4 +1,4 @@
-const CACHE_NAME = "novel-reader-v0.5.0";
+const CACHE_NAME = "novel-reader-v0.5.1";
 const STATIC_SHELL = [
   "/",
   "/manifest.json",

@@ -278,7 +278,17 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         applied = repo.apply_exclude_rules(purge=purge, cache_dir=settings.cache_dir)
         return {"applied": applied, "stats": repo.get_library_stats()}
 
-    # --- Tags & Books Routes ---
+    # --- Authors, Tags & Books Routes ---
+
+    @application.get("/api/authors")
+    def list_authors(
+        q: str = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=500),
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        items = repo.list_authors(q=q, simplified=simplified, opencc_mode=mode, limit=limit)
+        return {"items": items}
 
     @application.get("/api/tags")
     def list_tags(
@@ -444,10 +454,15 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         return {"book": book}
 
     @application.patch("/api/books/{book_id}")
-    def patch_book(book_id: int, req: BookUpdateRequest) -> dict[str, Any]:
+    def patch_book(
+        book_id: int,
+        req: BookUpdateRequest,
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
         payload = req.model_dump(exclude_unset=True)
         try:
-            updated = repo.update_book(book_id, payload)
+            updated = repo.update_book(book_id, payload, simplified=simplified, opencc_mode=mode)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not updated:

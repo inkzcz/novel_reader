@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.5.0 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
+   novel_reader v0.5.1 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
    Zero External CDN
    ========================================================= */
 
@@ -1348,6 +1348,42 @@ body {
 
 .subpanel-toc {
   max-height: 44vh;
+}
+
+.subpanel-tags {
+  max-height: 41vh;
+}
+
+.reader-author-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.reader-author-form {
+  flex-wrap: wrap;
+}
+
+.reader-author-select {
+  max-width: 156px;
+}
+
+.subpanel-divider {
+  height: 1px;
+  background: var(--r-border);
+  margin: 1px 0;
+  flex-shrink: 0;
+}
+
+.reader-view .tag-chip:not(.state-include):not(.state-exclude) {
+  background: var(--r-bg);
+  color: var(--r-text);
+  border-color: var(--r-border);
+}
+
+.reader-view .tag-chip:not(.state-include):not(.state-exclude):hover {
+  background: var(--r-chip-bg);
+  border-color: var(--r-accent);
 }
 
 .subpanel-compact-bar {
