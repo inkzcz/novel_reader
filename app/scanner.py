@@ -1,19 +1,25 @@
-"""Non-blocking background & incremental library scanner with directory-level exclusion pruning."""
+"""Non-blocking background & incremental library scanner with 0B filter, #tag extraction, and dir pruning."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import re
+import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from app.converter import normalize_search_text
-from app.db import Database, utc_now_iso
+from app.db import Database, canonical_tag_key, parse_tag_category, utc_now_iso
 from app.exclusions import ExclusionMatcher
-from app.parser import SUPPORTED_EXTENSIONS, BookParserService
+from app.parser import (
+    SUPPORTED_EXTENSIONS,
+    BookParserService,
+    extract_leading_txt_hashtags,
+    has_effective_content,
+)
 
 
 _BRACKET_TITLE_AUTHOR_RE = re.compile(
@@ -54,7 +60,7 @@ def compute_file_sha256(file_path: Path) -> str:
 
 
 class LibraryScanner:
-    """Thread-safe incremental & force library scanner with directory-level exclusion pruning."""
+    """Thread-safe incremental & force library scanner with directory pruning, 0B skip, and TXT #tag extraction."""
 
     def __init__(
         self,
@@ -91,7 +97,6 @@ class LibraryScanner:
             self._status.update(kwargs)
 
     def start_async_scan(self, force: bool = False) -> dict[str, Any]:
-        """Start a background scan without blocking Web server startup or HTTP responses."""
         with self._state_lock:
             if self._status["running"]:
                 return dict(self._status)
@@ -138,8 +143,56 @@ class LibraryScanner:
             ).fetchall()
         return ExclusionMatcher([dict(r) for r in rows])
 
+    @staticmethod
+    def _bind_extracted_tags_in_conn(
+        conn: sqlite3.Connection,
+        book_id: int,
+        raw_tags: list[str],
+        tag_cache_by_norm: dict[str, int],
+        now: str,
+    ) -> int:
+        """Supplementarily attach extracted #tags using case-insensitive & Simp/Trad canonical normalization."""
+        bound = 0
+        for raw in raw_tags:
+            parsed_name, category = parse_tag_category(raw)
+            if not parsed_name:
+                continue
+            canon = canonical_tag_key(parsed_name)
+            if not canon:
+                continue
+
+            tag_id = tag_cache_by_norm.get(canon)
+            if tag_id is None:
+                existing = conn.execute(
+                    "SELECT id FROM tags WHERE name_norm = ? OR LOWER(name) = LOWER(?) LIMIT 1",
+                    (canon, parsed_name),
+                ).fetchone()
+                if existing is not None:
+                    tag_id = int(existing["id"])
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO tags (name, name_norm, category, color, use_count, last_used_at, created_at)
+                        VALUES (?, ?, ?, '', 0, ?, ?)
+                        """,
+                        (parsed_name, canon, category, now, now),
+                    )
+                    tag_id = int(cur.lastrowid)
+                tag_cache_by_norm[canon] = tag_id
+
+            ins = conn.execute(
+                "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                (book_id, tag_id, now),
+            )
+            if ins.rowcount > 0:
+                conn.execute(
+                    "UPDATE tags SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
+                    (now, tag_id),
+                )
+                bound += 1
+        return bound
+
     def scan(self, force: bool = False, *, _from_worker: bool = False) -> dict[str, Any]:
-        """Execute incremental (or forced full) library scan safely under lock."""
         with self._run_lock:
             t0 = time.perf_counter()
             started_at = utc_now_iso()
@@ -183,16 +236,18 @@ class LibraryScanner:
         self.novels_dir.mkdir(parents=True, exist_ok=True)
         root = self.novels_dir.resolve()
         matcher = self._load_active_matcher()
+        filter_forum = self.parser.filter_forum_lines if self.parser is not None else True
 
         disk_files: dict[str, tuple[Path, int, int, str]] = {}
+        empty_paths_on_disk: set[str] = set()
         pruned_dirs = 0
         skipped_excluded_files = 0
+        skipped_empty_files = 0
 
         for dirpath, dirnames, filenames in os.walk(root):
             rel_dir_path = Path(dirpath).relative_to(root).as_posix()
             rel_dir = "" if rel_dir_path == "." else rel_dir_path
 
-            # Directory-level pruning: directly skip hidden & rule-matched subdirectories before descending!
             kept_dirs: list[str] = []
             for d in dirnames:
                 if d.startswith("."):
@@ -219,6 +274,12 @@ class LibraryScanner:
                     st = full_path.stat()
                 except OSError:
                     continue
+
+                if not has_effective_content(full_path, st.st_size, ext, filter_forum_lines=filter_forum):
+                    skipped_empty_files += 1
+                    empty_paths_on_disk.add(rel_path)
+                    continue
+
                 disk_files[rel_path] = (full_path, st.st_size, st.st_mtime_ns, ext)
 
         total_on_disk = len(disk_files)
@@ -235,6 +296,7 @@ class LibraryScanner:
         unchanged = 0
         marked_missing = 0
         excluded_hidden = 0
+        auto_tagged_books = 0
         cache_invalidated_ids: list[int] = []
 
         if force and self.parser is not None:
@@ -244,7 +306,8 @@ class LibraryScanner:
             existing_rows = conn.execute(
                 """
                 SELECT id, content_hash, rel_path, filename, title, title_custom,
-                       author, author_custom, file_size, mtime_ns, is_missing, is_excluded
+                       author, author_custom, file_size, mtime_ns, auto_tag_scanned,
+                       is_missing, is_excluded
                 FROM books
                 """
             ).fetchall()
@@ -253,25 +316,40 @@ class LibraryScanner:
                 row["rel_path"]: dict(row) for row in existing_rows
             }
 
+            tag_cache_by_norm: dict[str, int] = {
+                r["name_norm"]: int(r["id"])
+                for r in conn.execute("SELECT id, name_norm FROM tags").fetchall()
+            }
+
             now = utc_now_iso()
             excluded_existing_ids: set[int] = set()
+            empty_existing_ids: set[int] = set()
 
-            # First pass on DB rows: hide any existing indexed records that match active exclusion rules
             for row_dict in existing_by_path.values():
-                if matcher.is_file_excluded(row_dict["rel_path"]):
-                    excluded_existing_ids.add(int(row_dict["id"]))
+                rid = int(row_dict["id"])
+                rpath = row_dict["rel_path"]
+                if matcher.is_file_excluded(rpath):
+                    excluded_existing_ids.add(rid)
                     if int(row_dict["is_excluded"] or 0) == 0:
                         conn.execute(
                             "UPDATE books SET is_excluded = 1, updated_at = ? WHERE id = ?",
-                            (now, row_dict["id"]),
+                            (now, rid),
                         )
                         excluded_hidden += 1
+                elif rpath in empty_paths_on_disk:
+                    empty_existing_ids.add(rid)
+                    if int(row_dict["file_size"] or 0) > 0:
+                        conn.execute(
+                            "UPDATE books SET file_size = 0, updated_at = ? WHERE id = ?",
+                            (now, rid),
+                        )
 
-            # Non-excluded DB books whose paths are no longer on disk are candidates for rename/move relinking
             orphan_candidates_by_hash: dict[str, list[dict[str, Any]]] = {}
             for row_dict in existing_by_path.values():
+                rid = int(row_dict["id"])
                 if (
-                    int(row_dict["id"]) not in excluded_existing_ids
+                    rid not in excluded_existing_ids
+                    and rid not in empty_existing_ids
                     and row_dict["rel_path"] not in disk_files
                 ):
                     orphan_candidates_by_hash.setdefault(row_dict["content_hash"], []).append(row_dict)
@@ -294,17 +372,32 @@ class LibraryScanner:
 
                 if rel_path in existing_by_path:
                     row = existing_by_path[rel_path]
+                    rid = int(row["id"])
                     was_excluded_or_missing = int(row["is_missing"] or 0) != 0 or int(row["is_excluded"] or 0) != 0
                     is_same_stat = row["file_size"] == size and row["mtime_ns"] == mtime_ns
+                    needs_auto_tag_backfill = ext == ".txt" and int(row.get("auto_tag_scanned") or 0) == 0
 
                     if is_same_stat and not was_excluded_or_missing and not force:
+                        if needs_auto_tag_backfill:
+                            found_tags = extract_leading_txt_hashtags(full_path)
+                            if found_tags:
+                                bound = self._bind_extracted_tags_in_conn(conn, rid, found_tags, tag_cache_by_norm, now)
+                                if bound > 0:
+                                    auto_tagged_books += 1
+                            conn.execute("UPDATE books SET auto_tag_scanned = 1 WHERE id = ?", (rid,))
                         unchanged += 1
                         continue
 
                     if is_same_stat and was_excluded_or_missing and not force:
+                        if needs_auto_tag_backfill:
+                            found_tags = extract_leading_txt_hashtags(full_path)
+                            if found_tags:
+                                bound = self._bind_extracted_tags_in_conn(conn, rid, found_tags, tag_cache_by_norm, now)
+                                if bound > 0:
+                                    auto_tagged_books += 1
                         conn.execute(
-                            "UPDATE books SET is_missing = 0, is_excluded = 0, updated_at = ? WHERE id = ?",
-                            (now, row["id"]),
+                            "UPDATE books SET is_missing = 0, is_excluded = 0, auto_tag_scanned = 1, updated_at = ? WHERE id = ?",
+                            (now, rid),
                         )
                         updated += 1
                         continue
@@ -330,6 +423,7 @@ class LibraryScanner:
                             file_size = ?,
                             mtime_ns = ?,
                             chapter_count = CASE WHEN ? THEN 0 ELSE chapter_count END,
+                            auto_tag_scanned = 1,
                             is_missing = 0,
                             is_excluded = 0,
                             updated_at = ?
@@ -347,11 +441,18 @@ class LibraryScanner:
                             mtime_ns,
                             1 if (not is_same_stat or force) else 0,
                             now,
-                            row["id"],
+                            rid,
                         ),
                     )
+                    if ext == ".txt":
+                        found_tags = extract_leading_txt_hashtags(full_path)
+                        if found_tags:
+                            bound = self._bind_extracted_tags_in_conn(conn, rid, found_tags, tag_cache_by_norm, now)
+                            if bound > 0:
+                                auto_tagged_books += 1
+
                     if not is_same_stat:
-                        cache_invalidated_ids.append(int(row["id"]))
+                        cache_invalidated_ids.append(rid)
                         updated += 1
                     else:
                         unchanged += 1
@@ -370,6 +471,7 @@ class LibraryScanner:
                         break
 
                 if matched_orphan is not None:
+                    target_book_id = int(matched_orphan["id"])
                     new_title = matched_orphan["title"] if matched_orphan["title_custom"] else parsed_title
                     new_author = (
                         matched_orphan["author"]
@@ -390,6 +492,7 @@ class LibraryScanner:
                             folder_norm = ?,
                             file_size = ?,
                             mtime_ns = ?,
+                            auto_tag_scanned = 1,
                             is_missing = 0,
                             is_excluded = 0,
                             updated_at = ?
@@ -408,21 +511,30 @@ class LibraryScanner:
                             size,
                             mtime_ns,
                             now,
-                            matched_orphan["id"],
+                            target_book_id,
                         ),
                     )
+                    if ext == ".txt":
+                        found_tags = extract_leading_txt_hashtags(full_path)
+                        if found_tags:
+                            bound = self._bind_extracted_tags_in_conn(
+                                conn, target_book_id, found_tags, tag_cache_by_norm, now
+                            )
+                            if bound > 0:
+                                auto_tagged_books += 1
                     relinked += 1
                 else:
-                    conn.execute(
+                    cur = conn.execute(
                         """
                         INSERT INTO books (
                             content_hash, rel_path, filename, ext,
                             title, title_custom, title_norm,
                             author, author_custom, author_norm,
                             filename_norm, folder_norm,
-                            file_size, mtime_ns, is_missing, is_excluded,
+                            file_size, mtime_ns, auto_tag_scanned,
+                            is_missing, is_excluded,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)
                         """,
                         (
                             content_hash,
@@ -441,12 +553,22 @@ class LibraryScanner:
                             now,
                         ),
                     )
+                    new_book_id = int(cur.lastrowid)
+                    if ext == ".txt":
+                        found_tags = extract_leading_txt_hashtags(full_path)
+                        if found_tags:
+                            bound = self._bind_extracted_tags_in_conn(
+                                conn, new_book_id, found_tags, tag_cache_by_norm, now
+                            )
+                            if bound > 0:
+                                auto_tagged_books += 1
                     added += 1
 
             for row_dict in existing_by_path.values():
                 rid = int(row_dict["id"])
                 if (
                     rid not in excluded_existing_ids
+                    and rid not in empty_existing_ids
                     and row_dict["rel_path"] not in disk_files
                     and rid not in claimed_orphan_ids
                     and row_dict["is_missing"] == 0
@@ -474,7 +596,9 @@ class LibraryScanner:
             "marked_missing": marked_missing,
             "pruned_dirs": pruned_dirs,
             "skipped_excluded_files": skipped_excluded_files,
+            "skipped_empty_files": skipped_empty_files,
             "excluded_hidden": excluded_hidden,
+            "auto_tagged_books": auto_tagged_books,
             "started_at": started_at,
             "scanned_at": finished_at,
             "duration_ms": duration_ms,
