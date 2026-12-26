@@ -1,4 +1,4 @@
-"""Streaming on-demand chapter parser with SQLite-persisted chapter indices and incremental cache."""
+"""Streaming on-demand chapter parser, leading #tag extractor, empty-file detector, and preview reader."""
 
 from __future__ import annotations
 
@@ -13,17 +13,15 @@ from typing import Any
 
 from docx import Document
 
-from app.db import Database, utc_now_iso
+from app.db import Database, parse_tag_category, utc_now_iso
 
 
 PARSER_VERSION = 2
 SUPPORTED_EXTENSIONS = {".txt", ".docx", ".doc"}
 
-# Cap single reading chunk around ~42KB (~14,000 CJK chars) so mobile pages stay ultra-lightweight
 SOFT_SPLIT_BYTES = 36 * 1024
 MAX_CHAPTER_BYTES = 54 * 1024
 
-# Chapter heading detection patterns
 _CHAPTER_PATTERNS = [
     re.compile(
         r"^\s*(?:正文\s*)?第\s*[零一二三四五六七八九十百千万两〇0-9]+\s*[章节回卷集部篇幕季]"
@@ -40,7 +38,6 @@ _CHAPTER_PATTERNS = [
     re.compile(r"^\s*[【\[（(]?\s*[0-9]{1,4}\s*[】\]）)、.]\s*[^。！？；，,”\"'’]{1,36}\s*$"),
 ]
 
-# High-confidence community / forum edit and moderation metadata lines (strictly neutral)
 _FORUM_NOTICE_LINE_PATTERNS = [
     re.compile(
         r"^\s*[\[【（(]?\s*(?:本帖|此帖|该帖|帖子|本文)?最后由\s*.{1,40}?\s*于\s*"
@@ -57,12 +54,21 @@ _FORUM_NOTICE_LINE_PATTERNS = [
     ),
 ]
 
-# Residual inline BBCode formatting tags occasionally left in exported posts
 _BBCODE_TAG_RE = re.compile(
     r"\[/?(?:align|size|color|backcolor|font|b|i|u|s|url|img|quote|code|table|tr|td|p|hr|hide|free)"
     r"(?:=[^\]]{0,64})?\]",
     re.IGNORECASE,
 )
+
+# Leading TXT #tag recognition patterns (e.g. "标签：#科幻，#推理" / "Tag:#SciFi #太空")
+_TAG_LINE_HEADER_RE = re.compile(
+    r"^\s*[\[【（(]?\s*(?:标签|標籤|tag|tags|关键词|關鍵詞)\s*[\]】）)]?\s*[:：]?\s*(?P<body>.+?)\s*$",
+    re.IGNORECASE,
+)
+_PURE_HASHTAG_LINE_RE = re.compile(
+    r"^\s*#[^\s#，,、；;|/]+(?:[\s，,、；;|/]+#[^\s#，,、；;|/]+)*\s*$"
+)
+_HASHTAG_TOKEN_RE = re.compile(r"#([^\s#，,、；;。！？!?\"'“”‘’（）()\[\]【】<>《》|/\\]{1,36})")
 
 
 @dataclass(frozen=True)
@@ -127,6 +133,18 @@ def detect_txt_encoding(file_path: Path) -> str:
     return "utf-8"
 
 
+def _decode_head_bytes(raw: bytes, is_eof: bool) -> tuple[str, str]:
+    if raw.startswith(codecs.BOM_UTF8):
+        return raw[3:].decode("utf-8", errors="ignore"), "utf-8-sig"
+    if raw.startswith(codecs.BOM_UTF16_LE):
+        return raw[2:].decode("utf-16-le", errors="ignore"), "utf-16-le"
+    if raw.startswith(codecs.BOM_UTF16_BE):
+        return raw[2:].decode("utf-16-be", errors="ignore"), "utf-16-be"
+    if _is_valid_utf8_chunk(raw, is_eof=is_eof):
+        return raw.decode("utf-8", errors="ignore"), "utf-8"
+    return raw.decode("gb18030", errors="ignore"), "gb18030"
+
+
 def _is_valid_utf8_chunk(chunk: bytes, is_eof: bool) -> bool:
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     try:
@@ -134,6 +152,109 @@ def _is_valid_utf8_chunk(chunk: bytes, is_eof: bool) -> bool:
         return True
     except UnicodeDecodeError:
         return False
+
+
+def has_effective_content(file_path: Path, file_size: int, ext: str, filter_forum_lines: bool = True) -> bool:
+    """Return False for 0B files or small files containing zero effective readable text."""
+    if file_size <= 0:
+        return False
+
+    if ext == ".txt" and file_size <= 4096:
+        try:
+            raw = file_path.read_bytes()
+        except OSError:
+            return False
+        text, _ = _decode_head_bytes(raw, is_eof=True)
+        for line in text.splitlines():
+            cleaned = clean_forum_line(line, enable_filter=filter_forum_lines)
+            if cleaned:
+                return True
+        return False
+
+    if ext == ".docx" and file_size <= 32768:
+        try:
+            doc = Document(str(file_path))
+            for para in doc.paragraphs:
+                if para.text and para.text.strip():
+                    return True
+            for tbl in doc.tables:
+                for row in tbl.rows:
+                    for cell in row.cells:
+                        if cell.text and cell.text.strip():
+                            return True
+            return False
+        except Exception:
+            return True
+
+    return True
+
+
+def extract_leading_txt_hashtags(
+    file_path: Path,
+    *,
+    max_non_empty_lines: int = 15,
+    max_chars: int = 1000,
+) -> list[str]:
+    """Extract #tags from the opening lines/1000 chars of a .txt file without modifying the source."""
+    try:
+        st_size = file_path.stat().st_size
+        if st_size <= 0:
+            return []
+        with file_path.open("rb") as f:
+            head_bytes = f.read(min(8192, st_size))
+    except OSError:
+        return []
+
+    decoded, _ = _decode_head_bytes(head_bytes, is_eof=(len(head_bytes) == st_size))
+    if not decoded:
+        return []
+
+    discovered: list[str] = []
+    seen_lower: set[str] = set()
+    non_empty_seen = 0
+    chars_seen = 0
+
+    for raw_line in decoded.splitlines():
+        line = raw_line.replace("\u3000", " ").strip()
+        if not line:
+            continue
+
+        non_empty_seen += 1
+        if non_empty_seen > max_non_empty_lines or chars_seen >= max_chars:
+            break
+        chars_seen += len(line)
+
+        candidate_segment: str | None = None
+        m_header = _TAG_LINE_HEADER_RE.match(line)
+        if m_header and "#" in m_header.group("body"):
+            candidate_segment = m_header.group("body")
+        elif _PURE_HASHTAG_LINE_RE.match(line):
+            candidate_segment = line
+
+        if not candidate_segment:
+            continue
+
+        for raw_tok in _HASHTAG_TOKEN_RE.findall(candidate_segment):
+            cleaned_tok = raw_tok.strip(" :：-—_.")
+            if not cleaned_tok or cleaned_tok.isdigit():
+                continue
+            parsed_name, _ = parse_tag_category(cleaned_tok)
+            if not parsed_name or len(parsed_name) > 48:
+                continue
+            key = parsed_name.casefold()
+            if key not in seen_lower:
+                seen_lower.add(key)
+                discovered.append(parsed_name)
+
+    return discovered
+
+
+def _is_pure_tag_metadata_line(line: str) -> bool:
+    if _TAG_LINE_HEADER_RE.match(line) and "#" in line:
+        return True
+    if _PURE_HASHTAG_LINE_RE.match(line):
+        return True
+    return False
 
 
 def _stream_index_utf8_or_gb_file(
@@ -271,7 +392,6 @@ def _transcode_utf16_to_cache(src_path: Path, encoding: str, dest_txt_path: Path
 
 
 def _extract_docx_to_cache(src_path: Path, dest_txt_path: Path) -> None:
-    """Extract paragraphs (preserving heading text) from .docx into cached UTF-8 text."""
     dest_txt_path.parent.mkdir(parents=True, exist_ok=True)
     doc = Document(str(src_path))
     with dest_txt_path.open("w", encoding="utf-8", newline="\n") as out:
@@ -289,7 +409,6 @@ def _extract_docx_to_cache(src_path: Path, dest_txt_path: Path) -> None:
 
 
 def _strip_simple_rtf(raw_bytes: bytes) -> str:
-    """Fallback lightweight RTF stripper when a .doc file is actually RTF."""
     text = raw_bytes.decode("latin1", errors="ignore")
     out_bytes = bytearray()
     i = 0
@@ -329,7 +448,6 @@ def _strip_simple_rtf(raw_bytes: bytes) -> str:
 
 
 def _extract_doc_to_cache(src_path: Path, dest_txt_path: Path) -> None:
-    """Extract text from legacy .doc using antiword / catdoc (with disguised-format fallbacks)."""
     dest_txt_path.parent.mkdir(parents=True, exist_ok=True)
     with src_path.open("rb") as f:
         magic = f.read(8)
@@ -393,7 +511,7 @@ def _extract_doc_to_cache(src_path: Path, dest_txt_path: Path) -> None:
 
 
 class BookParserService:
-    """Manages SQLite-persisted chapter indices, extracted text caches, and low-memory slice reading."""
+    """Manages SQLite-persisted chapter indices, extracted text caches, previews, and slice reading."""
 
     def __init__(self, db: Database, novels_dir: Path, cache_dir: Path, filter_forum_lines: bool = True) -> None:
         self.db = db
@@ -435,6 +553,100 @@ class BookParserService:
             cur = conn.execute("DELETE FROM chapter_indices")
             cleared = max(cleared, cur.rowcount)
         return cleared
+
+    def read_book_preview(self, book_id: int, rel_path: str, max_chars: int = 480) -> dict[str, Any]:
+        """Read a fast ~300-600 character opening preview without indexing or loading the entire file."""
+        try:
+            file_path = self.resolve_book_path(rel_path)
+            if not file_path.exists():
+                return {"paragraphs": [], "char_estimate": 0}
+            st = file_path.stat()
+        except (OSError, ValueError):
+            return {"paragraphs": [], "char_estimate": 0}
+
+        if st.st_size <= 0:
+            return {"paragraphs": [], "char_estimate": 0}
+
+        ext = file_path.suffix.lower()
+        paragraphs: list[str] = []
+        collected = 0
+        char_estimate = max(1, st.st_size // 3)
+
+        if ext == ".txt":
+            try:
+                with file_path.open("rb") as f:
+                    head = f.read(min(16384, st.st_size))
+                decoded, enc = _decode_head_bytes(head, is_eof=(len(head) == st.st_size))
+                char_estimate = max(1, st.st_size // (2 if enc.startswith(("gb", "utf-16")) else 3))
+                for idx, raw_line in enumerate(decoded.splitlines()):
+                    cleaned = clean_forum_line(raw_line, enable_filter=self.filter_forum_lines)
+                    if not cleaned:
+                        continue
+                    if idx < 15 and _is_pure_tag_metadata_line(cleaned):
+                        continue
+                    paragraphs.append(cleaned)
+                    collected += len(cleaned)
+                    if collected >= max_chars:
+                        break
+            except OSError:
+                pass
+        else:
+            cached_txt = self.cached_content_path(book_id)
+            if cached_txt.exists():
+                try:
+                    csize = cached_txt.stat().st_size
+                    char_estimate = max(1, csize // 3)
+                    with cached_txt.open("rb") as f:
+                        raw_slice = f.read(min(12288, csize))
+                    for raw_line in raw_slice.decode("utf-8", errors="ignore").splitlines():
+                        cleaned = clean_forum_line(raw_line, enable_filter=self.filter_forum_lines)
+                        if not cleaned:
+                            continue
+                        paragraphs.append(cleaned)
+                        collected += len(cleaned)
+                        if collected >= max_chars:
+                            break
+                except OSError:
+                    pass
+            elif ext == ".docx":
+                try:
+                    doc = Document(str(file_path))
+                    total_doc_chars = 0
+                    for para in doc.paragraphs:
+                        t = para.text.strip()
+                        if not t:
+                            continue
+                        total_doc_chars += len(t)
+                        if collected < max_chars:
+                            cleaned = clean_forum_line(t, enable_filter=self.filter_forum_lines)
+                            if cleaned:
+                                paragraphs.append(cleaned)
+                                collected += len(cleaned)
+                    char_estimate = max(1, total_doc_chars)
+                except Exception:
+                    pass
+            elif ext == ".doc":
+                try:
+                    _, ch_paras = self.read_chapter_paragraphs(book_id, rel_path, 0)
+                    for p in ch_paras:
+                        paragraphs.append(p)
+                        collected += len(p)
+                        if collected >= max_chars:
+                            break
+                except Exception:
+                    pass
+
+        if paragraphs and collected > max_chars + 80:
+            # Trim final paragraph cleanly so preview stays around ~300-600 chars
+            excess = collected - max_chars
+            last = paragraphs[-1]
+            if len(last) > excess + 20:
+                paragraphs[-1] = last[: len(last) - excess].rstrip() + "……"
+
+        return {
+            "paragraphs": paragraphs,
+            "char_estimate": char_estimate,
+        }
 
     def get_or_build_index(self, book_id: int, rel_path: str) -> dict[str, Any]:
         """Return SQLite-persisted chapter index validated against file size + mtime_ns, building on demand."""

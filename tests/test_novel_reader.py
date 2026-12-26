@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.4.0",
+            app_version="0.5.0",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.4.1",
+            app_version="0.5.1",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.4.1")
+            self.assertEqual(health["version"], "0.5.1")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -465,6 +465,341 @@ class NovelReaderTestCase(unittest.TestCase):
 
         for fp in (f_bak1, f_bak2, f_quar, f_draft, f_keep):
             self.assertTrue(fp.exists(), f"Source file must never be deleted: {fp}")
+
+    def test_10_txt_leading_hashtag_auto_extraction_and_manual_preservation(self) -> None:
+        tagged_txt_1 = self.novels_dir / "深海科考日志.txt"
+        raw_1 = (
+            "标签：#科幻，#SciFi，#深海探索、#scifi\n"
+            "Tag: #纪实 #硬核科普\n"
+            "第一章 潜入海沟\n"
+            "深潜器在四千米水深处开启了外部照明灯组。\n"
+        )
+        tagged_txt_1.write_text(raw_1, encoding="utf-8")
+
+        tagged_txt_2 = self.novels_dir / "古镇推理手札.txt"
+        raw_2 = (
+            "#悬疑 #推理 #SCIFI\n"
+            "第一章 雨夜访客\n"
+            "老街尽头的钟表铺在打烊前迎来了一位陌生客人。\n"
+        )
+        tagged_txt_2.write_text(raw_2, encoding="utf-8")
+
+        bytes_before = tagged_txt_1.read_bytes()
+        scan_res = self.client.post("/api/library/scan").json()["scan"]
+        self.assertEqual(scan_res["added"], 2)
+        self.assertEqual(scan_res["auto_tagged_books"], 2)
+        self.assertEqual(tagged_txt_1.read_bytes(), bytes_before)
+
+        books_by_title = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        b1 = books_by_title["深海科考日志"]
+        b2 = books_by_title["古镇推理手札"]
+
+        b1_tag_norms = {t["name"].lower() for t in b1["tags"]}
+        self.assertEqual(b1_tag_norms, {"科幻", "scifi", "深海探索", "纪实", "硬核科普"})
+
+        # Case-insensitive normalization must share the exact same SciFi tag ID across both books
+        b1_scifi_id = next(t["id"] for t in b1["tags"] if t["name"].lower() == "scifi")
+        b2_scifi_id = next(t["id"] for t in b2["tags"] if t["name"].lower() == "scifi")
+        self.assertEqual(b1_scifi_id, b2_scifi_id)
+
+        # Attach a manual user tag, then modify the file to add a new #tag -> manual tag must stay intact
+        self.client.post(f"/api/books/{b1['id']}/tags", json={"name": "专题:年度精选"})
+        tagged_txt_1.write_text(raw_1.replace("#硬核科普", "#硬核科普 #海洋学"), encoding="utf-8")
+
+        rescan = self.client.post("/api/library/scan").json()["scan"]
+        self.assertEqual(rescan["updated"], 1)
+        b1_after = self.client.get(f"/api/books/{b1['id']}").json()["book"]
+        after_names = {t["name"] for t in b1_after["tags"]}
+        self.assertIn("专题:年度精选", after_names)
+        self.assertIn("海洋学", after_names)
+
+    def test_11_multi_source_tag_merge_and_deduplication(self) -> None:
+        books = {b["title"]: b["id"] for b in self.client.get("/api/books").json()["items"]}
+        b_voyage = books["远航纪事"]
+        b_time = books["時間旅行筆記"]
+        b_space = books["星际观测档案"]
+        b_glacier = books["冰川考察手记"]
+
+        t_target = self.client.post("/api/tags", json={"name": "题材:科幻"}).json()["tag"]["id"]
+        t_src1 = self.client.post("/api/tags", json={"name": "硬科幻"}).json()["tag"]["id"]
+        t_src2 = self.client.post("/api/tags", json={"name": "未来幻想"}).json()["tag"]["id"]
+        t_keep = self.client.post("/api/tags", json={"name": "状态:连载"}).json()["tag"]["id"]
+
+        # Overlapping bindings: b_space has BOTH target and t_src1; b_time has t_src1 + t_src2; b_voyage has t_src2 + t_keep
+        self.client.post(f"/api/books/{b_space}/tags", json={"tag_id": t_target})
+        self.client.post(f"/api/books/{b_space}/tags", json={"tag_id": t_src1})
+        self.client.post(f"/api/books/{b_time}/tags", json={"tag_id": t_src1})
+        self.client.post(f"/api/books/{b_time}/tags", json={"tag_id": t_src2})
+        self.client.post(f"/api/books/{b_voyage}/tags", json={"tag_id": t_src2})
+        self.client.post(f"/api/books/{b_voyage}/tags", json={"tag_id": t_keep})
+
+        # Invalid self-merge must fail cleanly with 400
+        bad_merge = self.client.post(
+            "/api/tags/merge",
+            json={"source_tag_ids": [t_target], "target_tag_id": t_target},
+        )
+        self.assertEqual(bad_merge.status_code, 400)
+
+        merge_resp = self.client.post(
+            "/api/tags/merge",
+            json={"source_tag_ids": [t_src1, t_src2], "target_tag_id": t_target},
+        )
+        self.assertEqual(merge_resp.status_code, 200)
+        merge_data = merge_resp.json()
+        self.assertEqual(sorted(merge_data["merged_source_ids"]), sorted([t_src1, t_src2]))
+        self.assertEqual(merge_data["target_tag"]["book_count"], 3)
+
+        # Source tags are deleted; only t_target and t_keep remain
+        remaining_tag_ids = {t["id"] for t in self.client.get("/api/tags").json()["items"]}
+        self.assertEqual(remaining_tag_ids, {t_target, t_keep})
+
+        # All 3 books now match target tag, and b_glacier remains the sole untagged book
+        merged_books = self.client.get("/api/books", params={"include_tags": str(t_target)}).json()
+        self.assertEqual({b["id"] for b in merged_books["items"]}, {b_space, b_time, b_voyage})
+
+        untagged_books = self.client.get("/api/books", params={"untagged": "true"}).json()
+        self.assertEqual([b["id"] for b in untagged_books["items"]], [b_glacier])
+
+    def test_12_zero_byte_and_empty_content_filtering_and_legacy_cleanup(self) -> None:
+        empty_0b = self.novels_dir / "空文件_零字节.txt"
+        empty_0b.write_bytes(b"")
+
+        empty_ws = self.novels_dir / "空文件_纯空白.txt"
+        empty_ws.write_text("\ufeff   \n\t  \r\n", encoding="utf-8")
+
+        empty_banner = self.novels_dir / "空文件_仅审核提示.txt"
+        empty_banner.write_text("本帖最后由 某人 于 2026-06-01 10:00 编辑\n本帖已通过审核\n", encoding="utf-8")
+
+        scan_res = self.client.post("/api/library/scan").json()["scan"]
+        self.assertEqual(scan_res["skipped_empty_files"], 3)
+        self.assertEqual(scan_res["added"], 0)
+        self.assertEqual(self.client.get("/api/books").json()["total"], 4)
+
+        # Simulate a legacy 0B record already present in SQLite before upgrade
+        db = self.app.state.db
+        with db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO books (
+                    content_hash, rel_path, filename, ext, title, title_norm,
+                    file_size, mtime_ns, created_at, updated_at
+                ) VALUES (
+                    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+                    'legacy_zero.txt', 'legacy_zero.txt', '.txt', '历史零字节记录', '历史零字节记录',
+                    0, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+                )
+                """
+            )
+
+        # Legacy 0B row must remain hidden from bookshelf, stats.total, and roam pool
+        stats = self.client.get("/api/library/stats").json()
+        self.assertEqual(stats["total"], 4)
+        self.assertEqual(stats["empty_count"], 1)
+
+        shelf = self.client.get("/api/books").json()
+        self.assertEqual(shelf["total"], 4)
+        self.assertNotIn("历史零字节记录", {b["title"] for b in shelf["items"]})
+
+        roam = self.client.get("/api/books/roam", params={"limit": 10}).json()
+        self.assertEqual(roam["pool_total"], 4)
+        self.assertNotIn("历史零字节记录", {b["title"] for b in roam["items"]})
+
+        # Safe index purge removes SQLite 0B row while leaving disk files untouched
+        purged = self.client.delete("/api/library/empty").json()
+        self.assertEqual(purged["removed"], 1)
+        self.assertEqual(purged["stats"]["empty_count"], 0)
+        self.assertTrue(empty_0b.exists())
+        self.assertTrue(empty_ws.exists())
+
+    def test_13_dynamic_filter_facet_counts_and_15k_books_benchmark(self) -> None:
+        books = {b["title"]: b["id"] for b in self.client.get("/api/books").json()["items"]}
+        b_voyage = books["远航纪事"]       # .txt
+        b_time = books["時間旅行筆記"]     # .txt
+        b_space = books["星际观测档案"]    # .docx
+        b_glacier = books["冰川考察手记"]  # .txt
+
+        t_scifi = self.client.post("/api/tags", json={"name": "题材:科幻"}).json()["tag"]["id"]
+        t_notes = self.client.post("/api/tags", json={"name": "体裁:手记"}).json()["tag"]["id"]
+
+        self.client.patch(
+            f"/api/books/{b_space}",
+            json={"organized": True, "reading_status": "finished", "is_favorite": True, "tag_ids": [t_scifi]},
+        )
+        self.client.patch(
+            f"/api/books/{b_time}",
+            json={"organized": True, "reading_status": "reading", "is_favorite": False, "tag_ids": [t_scifi, t_notes]},
+        )
+        self.client.patch(
+            f"/api/books/{b_glacier}",
+            json={"organized": False, "reading_status": "unread", "is_favorite": True, "tag_ids": [t_notes]},
+        )
+        # b_voyage stays: organized=False, unread, favorite=False, untagged (.txt)
+
+        # 1) Unfiltered facets
+        all_res = self.client.get("/api/books").json()
+        f_all = all_res["facets"]
+        self.assertEqual(f_all["total"], 4)
+        self.assertEqual(f_all["organized"], 2)
+        self.assertEqual(f_all["unorganized"], 2)
+        self.assertEqual(f_all["unread"], 2)
+        self.assertEqual(f_all["reading"], 1)
+        self.assertEqual(f_all["finished"], 1)
+        self.assertEqual(f_all["txt_count"], 3)
+        self.assertEqual(f_all["docx_count"], 1)
+        self.assertEqual(f_all["favorites"], 2)
+        self.assertEqual(f_all["untagged"], 1)
+        self.assertEqual(all_res["tag_counts"][str(t_scifi)], 2)
+        self.assertEqual(all_res["tag_counts"][str(t_notes)], 2)
+
+        # 2) Filter by include_tags = t_notes -> matches b_time (.txt, organized, reading) & b_glacier (.txt, unorganized, unread, fav)
+        notes_res = self.client.get("/api/books", params={"include_tags": str(t_notes)}).json()
+        fn = notes_res["facets"]
+        self.assertEqual(fn["total"], 2)
+        self.assertEqual(fn["organized"], 1)
+        self.assertEqual(fn["unorganized"], 1)
+        self.assertEqual(fn["reading"], 1)
+        self.assertEqual(fn["unread"], 1)
+        self.assertEqual(fn["finished"], 0)
+        self.assertEqual(fn["txt_count"], 2)
+        self.assertEqual(fn["docx_count"], 0)
+        self.assertEqual(fn["favorites"], 1)
+        self.assertEqual(fn["untagged"], 0)
+        self.assertEqual(notes_res["tag_counts"][str(t_scifi)], 1)
+        self.assertEqual(notes_res["tag_counts"][str(t_notes)], 2)
+
+        # 3) Keyword search q="星际" -> matches only b_space (.docx, organized, finished, fav)
+        kw_res = self.client.get("/api/books", params={"q": "星际"}).json()
+        fk = kw_res["facets"]
+        self.assertEqual(fk["total"], 1)
+        self.assertEqual(fk["organized"], 1)
+        self.assertEqual(fk["unorganized"], 0)
+        self.assertEqual(fk["docx_count"], 1)
+        self.assertEqual(fk["txt_count"], 0)
+        self.assertEqual(fk["favorites"], 1)
+
+        # 4) 15,000-book SQLite dynamic facet benchmark (< 200ms)
+        from app.db import Database
+        from app.repository import BookRepository
+
+        bench_db = Database(self.tmp_dir / "bench_15k.sqlite3")
+        bench_db.init_schema()
+        bench_repo = BookRepository(bench_db)
+
+        with bench_db.session() as conn:
+            conn.executemany(
+                "INSERT INTO tags (id, name, name_norm, category, color, use_count, created_at) VALUES (?, ?, ?, '', '', 100, '2026-01-01T00:00:00Z')",
+                [(i, f"标签{i}", f"标签{i}") for i in range(1, 11)],
+            )
+            statuses = ("unread", "reading", "finished", "dropped")
+            exts = (".txt", ".txt", ".txt", ".docx", ".doc")
+            book_rows = [
+                (
+                    f"hash_{i}",
+                    f"folder_{i % 20}/book_{i}{exts[i % 5]}",
+                    f"book_{i}{exts[i % 5]}",
+                    exts[i % 5],
+                    f"测试书目_{i}",
+                    f"测试书目_{i}",
+                    4096 + i,
+                    1000000 + i,
+                    1 if i % 3 == 0 else 0,
+                    statuses[i % 4],
+                    1 if i % 7 == 0 else 0,
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z",
+                )
+                for i in range(1, 15001)
+            ]
+            conn.executemany(
+                """
+                INSERT INTO books (
+                    content_hash, rel_path, filename, ext, title, title_norm,
+                    file_size, mtime_ns, organized, reading_status, is_favorite,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                book_rows,
+            )
+            bt_rows = []
+            for i in range(1, 15001):
+                if i % 5 != 0:
+                    bt_rows.append((i, (i % 5) + 1, "2026-01-01T00:00:00Z"))
+                if i % 2 == 0:
+                    bt_rows.append((i, 6 + (i % 5), "2026-01-01T00:00:00Z"))
+            conn.executemany(
+                "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                bt_rows,
+            )
+
+        t0 = time.perf_counter()
+        bench_res = bench_repo.query_books(
+            include_tag_ids=[2],
+            exclude_tag_ids=[7],
+            organized="false",
+            page=1,
+            page_size=36,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertGreater(bench_res["total"], 0)
+        self.assertEqual(
+            bench_res["facets"]["unread"]
+            + bench_res["facets"]["reading"]
+            + bench_res["facets"]["finished"]
+            + bench_res["facets"]["dropped"],
+            bench_res["total"],
+        )
+        self.assertLess(elapsed_ms, 250.0, f"15k dynamic facet query took {elapsed_ms:.1f}ms")
+
+    def test_14_random_roam_feed_preview_and_cross_chapter_sequence(self) -> None:
+        # 1) Random Roam with Traditional->Simplified preview & filter linkage
+        books = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        b_time_id = books["時間旅行筆記"]["id"]
+        b_glacier_id = books["冰川考察手记"]["id"]
+
+        self.client.patch(f"/api/books/{b_time_id}", json={"organized": True})
+
+        roam_org = self.client.get(
+            "/api/books/roam",
+            params={"organized": "true", "simplified": "true", "mode": "tw2sp", "limit": 4},
+        ).json()
+        self.assertEqual(roam_org["pool_total"], 1)
+        self.assertEqual(len(roam_org["items"]), 1)
+        item = roam_org["items"][0]
+        self.assertEqual(item["id"], b_time_id)
+        self.assertEqual(item["display_title"], "时间旅行笔记")
+        self.assertIn("软件", item["preview_text"])
+        self.assertGreater(item["char_estimate"], 10)
+
+        # Exclude already-seen IDs; when all IDs in pool are excluded, roam wraps seamlessly
+        roam_wrapped = self.client.get(
+            "/api/books/roam",
+            params={"organized": "true", "exclude_ids": str(b_time_id), "limit": 4},
+        ).json()
+        self.assertEqual(len(roam_wrapped["items"]), 1)
+        self.assertEqual(roam_wrapped["items"][0]["id"], b_time_id)
+
+        # 2) Sequential cross-chapter loading & bookmark toggle on large multi-chapter book
+        toc = self.client.get(f"/api/books/{b_glacier_id}/toc").json()
+        self.assertGreaterEqual(toc["chapter_count"], 2)
+
+        ch0 = self.client.get(f"/api/books/{b_glacier_id}/chapters/0").json()
+        ch1 = self.client.get(f"/api/books/{b_glacier_id}/chapters/1").json()
+        self.assertEqual(ch0["index"], 0)
+        self.assertEqual(ch1["index"], 1)
+        self.assertTrue(len(ch0["paragraphs"]) > 0 and len(ch1["paragraphs"]) > 0)
+
+        # Progress updates seamlessly as user scrolls into chapter 1
+        prog = self.client.put(
+            f"/api/books/{b_glacier_id}/progress",
+            json={
+                "chapter_index": 1,
+                "chapter_title": ch1["raw_title"],
+                "position_ratio": 0.35,
+                "paragraph_index": 3,
+                "overall_percent": round(((1 + 0.35) / toc["chapter_count"]) * 100, 1),
+            },
+        ).json()["progress"]
+        self.assertEqual(prog["chapter_index"], 1)
 
 
 if __name__ == "__main__":

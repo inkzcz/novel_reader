@@ -32,6 +32,11 @@ class TagUpdateRequest(BaseModel):
     color: str | None = Field(default=None, max_length=24)
 
 
+class TagMergeRequest(BaseModel):
+    source_tag_ids: list[int] = Field(..., min_length=1)
+    target_tag_id: int = Field(..., gt=0)
+
+
 class ExcludeRuleCreateRequest(BaseModel):
     pattern: str = Field(..., min_length=1, max_length=200)
     rule_type: str = Field(default="auto", max_length=16)
@@ -217,6 +222,11 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         removed = repo.purge_missing_books(cache_dir=settings.cache_dir)
         return {"removed": removed, "stats": repo.get_library_stats()}
 
+    @application.delete("/api/library/empty")
+    def purge_empty() -> dict[str, Any]:
+        removed = repo.purge_empty_books(cache_dir=settings.cache_dir)
+        return {"removed": removed, "stats": repo.get_library_stats()}
+
     # --- Selective Folder / File Exclusion Rule Routes ---
 
     @application.get("/api/exclusions")
@@ -287,6 +297,14 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @application.post("/api/tags/merge")
+    def merge_tags(req: TagMergeRequest) -> dict[str, Any]:
+        try:
+            result = repo.merge_tags(req.source_tag_ids, req.target_tag_id)
+            return {**result, "stats": repo.get_library_stats()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @application.patch("/api/tags/{tag_id}")
     def update_tag(tag_id: int, req: TagUpdateRequest) -> dict[str, Any]:
         try:
@@ -353,6 +371,66 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             return {"updated_count": updated_count, "stats": repo.get_library_stats()}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/books/roam")
+    def roam_books(
+        q: str = Query(default=""),
+        organized: str = Query(default="all", pattern="^(all|true|false)$"),
+        reading_status: str = Query(default="all", pattern="^(all|unread|reading|finished|dropped)$"),
+        ext: str = Query(default="all"),
+        favorite: bool = Query(default=False),
+        untagged: bool = Query(default=False),
+        min_rating: int = Query(default=0, ge=0, le=5),
+        include_tags: str = Query(default=""),
+        exclude_tags: str = Query(default=""),
+        include_tag_names: str = Query(default=""),
+        exclude_tag_names: str = Query(default=""),
+        exclude_ids: str = Query(default=""),
+        limit: int = Query(default=6, ge=1, le=20),
+        preview_chars: int = Query(default=480, ge=120, le=1200),
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        roam_data = repo.roam_books(
+            q=q,
+            organized=organized,
+            reading_status=reading_status,
+            ext=ext,
+            favorite=favorite,
+            untagged=untagged,
+            min_rating=min_rating,
+            include_tag_ids=_parse_csv_ints(include_tags),
+            exclude_tag_ids=_parse_csv_ints(exclude_tags),
+            include_tag_names=_parse_csv_strs(include_tag_names),
+            exclude_tag_names=_parse_csv_strs(exclude_tag_names),
+            exclude_book_ids=_parse_csv_ints(exclude_ids),
+            limit=limit,
+            simplified=simplified,
+            opencc_mode=mode,
+        )
+
+        enriched_items: list[dict[str, Any]] = []
+        for item in roam_data["items"]:
+            preview_info = parser.read_book_preview(
+                int(item["id"]),
+                str(item["rel_path"]),
+                max_chars=preview_chars,
+            )
+            raw_paras = preview_info.get("paragraphs") or []
+            preview_paras = [to_simplified(p, mode) for p in raw_paras] if simplified else raw_paras
+            enriched_items.append(
+                {
+                    **item,
+                    "preview_paragraphs": preview_paras,
+                    "preview_text": "\n".join(preview_paras),
+                    "char_estimate": int(preview_info.get("char_estimate") or 0),
+                }
+            )
+
+        return {
+            "pool_total": roam_data["pool_total"],
+            "items": enriched_items,
+        }
 
     @application.get("/api/books/{book_id}")
     def get_book(

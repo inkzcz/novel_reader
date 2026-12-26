@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.4.0</span>
+              <span id="app-version-badge" class="version-badge">v0.5.0</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -50,6 +50,17 @@
               强制重扫
             </button>
           </div>
+
+          <button id="btn-open-roam" class="btn btn-roam" type="button" title="按当前筛选条件进入卡片流随机漫游，上下滑动切换不同小说">
+            <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="16 3 21 3 21 8" stroke-linecap="round" stroke-linejoin="round"></polyline>
+              <line x1="4" y1="20" x2="21" y2="3" stroke-linecap="round"></line>
+              <polyline points="21 16 21 21 16 21" stroke-linecap="round" stroke-linejoin="round"></polyline>
+              <line x1="15" y1="15" x2="21" y2="21" stroke-linecap="round"></line>
+              <line x1="4" y1="4" x2="9" y2="9" stroke-linecap="round"></line>
+            </svg>
+            <span>随机漫游</span>
+          </button>
 
           <button id="btn-global-simplified" class="btn btn-surface" type="button" title="切换全局简繁显示">
             <span id="label-global-simplified">原文</span>
@@ -127,7 +138,7 @@
           <div class="filter-row">
             <span class="filter-label">阅读状态</span>
             <div class="pill-group" id="filter-status-group">
-              <button type="button" class="filter-pill active" data-status="all">全部</button>
+              <button type="button" class="filter-pill active" data-status="all">全部 <em id="stat-status-all">0</em></button>
               <button type="button" class="filter-pill" data-status="unread">未读 <em id="stat-unread">0</em></button>
               <button type="button" class="filter-pill" data-status="reading">在读 <em id="stat-reading">0</em></button>
               <button type="button" class="filter-pill" data-status="finished">已读 <em id="stat-finished">0</em></button>
@@ -138,7 +149,7 @@
           <div class="filter-row">
             <span class="filter-label">文档格式</span>
             <div class="pill-group" id="filter-ext-group">
-              <button type="button" class="filter-pill active" data-ext="all">全部格式</button>
+              <button type="button" class="filter-pill active" data-ext="all">全部格式 <em id="stat-ext-all">0</em></button>
               <button type="button" class="filter-pill" data-ext=".txt">TXT <em id="stat-txt">0</em></button>
               <button type="button" class="filter-pill" data-ext=".docx">DOCX <em id="stat-docx">0</em></button>
               <button type="button" class="filter-pill" data-ext=".doc">DOC <em id="stat-doc">0</em></button>
@@ -216,21 +227,66 @@
     </div>
   </div>
 
+  <!-- ===================== RANDOM ROAM VIEW (Vertical Snap-Scroll Discovery Feed) ===================== -->
+  <div id="roam-view" class="roam-view hidden" aria-label="随机漫游视图">
+    <header class="roam-topbar">
+      <div class="roam-topbar-left">
+        <button type="button" id="btn-roam-back" class="btn btn-surface btn-sm" title="返回主书架">
+          <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <polyline points="15 18 9 12 15 6" stroke-linecap="round" stroke-linejoin="round"></polyline>
+          </svg>
+          <span>返回书架</span>
+        </button>
+        <div class="roam-title-meta">
+          <div class="roam-title-row">
+            <strong>随机漫游</strong>
+            <span id="roam-pool-badge" class="summary-badge">漫游池 0 册</span>
+          </div>
+          <span id="roam-filter-hint" class="muted-text roam-filter-hint">全库随机 · 上下滑动切换不同小说</span>
+        </div>
+      </div>
+
+      <div class="roam-topbar-actions">
+        <button type="button" id="btn-roam-prev" class="btn btn-surface btn-sm" title="上一本 (↑)">↑ 上一本</button>
+        <button type="button" id="btn-roam-next" class="btn btn-surface btn-sm" title="下一本 (↓)">↓ 下一本</button>
+        <button type="button" id="btn-roam-shuffle" class="btn btn-primary btn-sm" title="重新随机抽取一批书目">换一批</button>
+        <button type="button" id="btn-roam-simplified" class="btn btn-surface btn-sm" title="切换简繁显示">
+          <span id="label-roam-simplified">原文</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="roam-feed" class="roam-feed"></div>
+
+    <div id="roam-empty-state" class="roam-empty-wrap hidden">
+      <div class="empty-state">
+        <h3>当前筛选范围内暂无可漫游书目</h3>
+        <p class="muted-text">请返回书架调整筛选条件或点击「扫描书库」入库非空文档。</p>
+        <div style="margin-top:14px;display:flex;gap:8px;justify-content:center;">
+          <button type="button" id="btn-roam-clear-filters" class="btn btn-primary btn-sm">清空筛选并重新漫游</button>
+          <button type="button" id="btn-roam-empty-back" class="btn btn-surface btn-sm">返回书架</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- ===================== READER VIEW (Eye-Care Paper Themes + Center-Tap Bottom Sheet) ===================== -->
   <div id="reader-view" class="reader-view hidden" data-reader-theme="parchment">
-    <!-- Scroll Mode Container (Tap center of text to open/close bottom control panel) -->
+    <!-- Scroll Mode Container (Continuous Cross-Chapter Stream + Tap Center to Toggle Menu) -->
     <div id="reader-scroll-container" class="reader-scroll-container">
       <article class="reader-article" id="reader-scroll-article">
-        <header class="chapter-header">
-          <p id="scroll-book-title" class="chapter-book-caption"></p>
-          <h2 id="scroll-chapter-title" class="chapter-heading"></h2>
-        </header>
-        <div id="scroll-paragraphs" class="chapter-content"></div>
-        <footer class="chapter-footer-nav">
-          <button type="button" id="btn-scroll-prev-chapter" class="reader-inline-btn">上一章</button>
-          <button type="button" id="btn-footer-back-shelf" class="reader-inline-btn">返回书架</button>
-          <button type="button" id="btn-scroll-next-chapter" class="reader-inline-btn reader-inline-primary">下一章</button>
-        </footer>
+        <div id="scroll-prev-loader" class="scroll-prev-loader hidden">
+          <button type="button" id="btn-scroll-load-prev" class="reader-inline-btn">↑ 加载上一章</button>
+        </div>
+        <div id="reader-scroll-stream" class="reader-scroll-stream"></div>
+        <div id="scroll-bottom-sentinel" class="scroll-bottom-sentinel">
+          <div id="scroll-stream-hint" class="scroll-stream-hint">继续下滑自动连读下一章</div>
+          <footer class="chapter-footer-nav">
+            <button type="button" id="btn-scroll-prev-chapter" class="reader-inline-btn">上一章</button>
+            <button type="button" id="btn-footer-back-shelf" class="reader-inline-btn">返回书架</button>
+            <button type="button" id="btn-scroll-next-chapter" class="reader-inline-btn reader-inline-primary">下一章</button>
+          </footer>
+        </div>
       </article>
     </div>
 
@@ -260,6 +316,9 @@
             <polyline points="15 18 9 12 15 6" stroke-linecap="round" stroke-linejoin="round"></polyline>
           </svg>
           <span>书架</span>
+        </button>
+        <button type="button" id="btn-reader-back-roam" class="callout-chip-btn hidden" title="返回随机漫游卡片流">
+          返回漫游
         </button>
 
         <div class="callout-title-wrap">
@@ -435,7 +494,7 @@
 
   <!-- ===================== MODALS ===================== -->
 
-  <!-- Modal 1: Exclusion Rules Manager (New in v0.4.0!) -->
+  <!-- Modal 1: Exclusion Rules Manager -->
   <div id="modal-exclusions" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="排除规则管理">
     <div class="modal-card modal-card-wide">
       <div class="modal-header">
@@ -529,11 +588,14 @@
     </div>
   </div>
 
-  <!-- Modal 3: Tag Manager -->
+  <!-- Modal 3: Tag Manager (with Multi-Source Tag Merge) -->
   <div id="modal-tag-manager" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="标签管理">
-    <div class="modal-card">
+    <div class="modal-card modal-card-wide">
       <div class="modal-header">
-        <h3>标签体系管理</h3>
+        <div>
+          <h3>标签体系管理与合并</h3>
+          <p class="muted-text" style="margin:3px 0 0">支持创建、重命名、删除及多源标签合并；扫描 TXT 开头 #标签 时自动大小写归一关联。</p>
+        </div>
         <button type="button" class="btn-close-modal" data-close-modal="modal-tag-manager">×</button>
       </div>
       <div class="modal-body">
@@ -548,6 +610,17 @@
           <input id="input-new-tag-name" type="text" class="input" maxlength="48" placeholder="输入标签名（大小写自动合并，如 题材:科幻、SciFi）" />
           <button type="submit" class="btn btn-primary">新建标签</button>
         </form>
+
+        <div id="tag-merge-panel" class="tag-merge-panel">
+          <div class="tag-merge-row">
+            <span class="tag-merge-label">勾选下方源标签 (<strong id="merge-source-count">0</strong>) 合并至：</span>
+            <select id="select-merge-target" class="select select-compact tag-merge-select" aria-label="合并目标标签">
+              <option value="">选择目标标签...</option>
+            </select>
+            <button type="button" id="btn-merge-tags" class="btn btn-sm btn-primary" disabled>执行合并</button>
+          </div>
+        </div>
+
         <div id="tag-manager-list" class="tag-manager-list"></div>
       </div>
     </div>

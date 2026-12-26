@@ -1,11 +1,12 @@
 /* =========================================================
-   novel_reader v0.4.0 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.5.0 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
   "use strict";
 
-  const STORAGE_KEY = "novel_reader_prefs_v4";
+  const STORAGE_KEY = "novel_reader_prefs_v5";
+  const MAX_STREAM_CHAPTERS = 6;
 
   const READER_THEME_META_COLORS = {
     white: "#FFFFFF",
@@ -56,6 +57,7 @@
     try {
       const raw =
         localStorage.getItem(STORAGE_KEY) ||
+        localStorage.getItem("novel_reader_prefs_v4") ||
         localStorage.getItem("novel_reader_prefs_v3") ||
         localStorage.getItem("novel_reader_prefs_v2") ||
         localStorage.getItem("novel_reader_prefs_v1");
@@ -77,12 +79,15 @@
   const state = {
     prefs: loadPrefs(),
     stats: null,
+    facets: null,
+    tagCounts: null,
     tags: [],
     books: [],
     excludeRules: [],
     excludedBookCount: 0,
     libraryFolders: [],
     quickExcludeBook: null,
+    mergeSourceTagIds: new Set(),
     totalBooks: 0,
     page: 1,
     pageSize: 36,
@@ -104,14 +109,30 @@
     batchTagOps: new Map(),
     editModalSelectedTags: new Set(),
 
+    roam: {
+      active: false,
+      items: [],
+      seenIds: new Set(),
+      poolTotal: 0,
+      currentIndex: 0,
+      loading: false,
+    },
+
     reader: {
       active: false,
+      openedFrom: "bookshelf", // 'bookshelf' | 'roam'
       book: null,
       chapters: [],
       tocReversed: false,
       tocFilter: "",
       chapterIndex: 0,
       chapterData: null,
+      loadedChapters: new Map(),
+      minLoadedChapter: 0,
+      maxLoadedChapter: 0,
+      loadingNextChapter: false,
+      loadingPrevChapter: false,
+      streamObserver: null,
       bookmarks: [],
       menuOpen: false,
       activePanel: null, // 'toc' | 'settings' | 'tags' | 'bookmarks' | null
@@ -140,6 +161,24 @@
     if (!bytes || bytes < 1024) return `${bytes || 0} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatWordEstimate(chars) {
+    const n = Number(chars) || 0;
+    if (n <= 0) return "";
+    if (n >= 10000) return `约 ${(n / 10000).toFixed(1)} 万字`;
+    return `约 ${n} 字`;
+  }
+
+  function findKnownBookById(bookId) {
+    if (state.reader.active && state.reader.book && state.reader.book.id === bookId) {
+      return state.reader.book;
+    }
+    const fromShelf = state.books.find((b) => b.id === bookId);
+    if (fromShelf) return fromShelf;
+    const fromRoam = state.roam.items.find((b) => b.id === bookId);
+    if (fromRoam) return fromRoam;
+    return null;
   }
 
   function escapeHtml(str) {
@@ -210,6 +249,9 @@
     rootStyle.setProperty("--reader-font-family", FONT_STACKS[p.fontFamily] || FONT_STACKS.sans);
 
     $("label-global-simplified").textContent = isSimplifiedActive() ? "简体" : "原文";
+    if ($("label-roam-simplified")) {
+      $("label-roam-simplified").textContent = isSimplifiedActive() ? "简体" : "原文";
+    }
     $("btn-callout-simplified").textContent = isSimplifiedActive() ? "简/原: 简体" : "简/原: 原文";
     $("btn-callout-simplified").classList.toggle("active", isSimplifiedActive());
 
@@ -252,28 +294,54 @@
     await Promise.all([loadStats(), loadTags(), loadBooks()]);
   }
 
+  function syncSummaryBadge() {
+    const badge = $("library-summary-badge");
+    if (!badge) return;
+    const globalTotal = state.stats ? state.stats.total : state.totalBooks;
+    const globalOrg = state.stats ? state.stats.organized : 0;
+    if (hasActiveFilters() && state.facets) {
+      badge.textContent = `筛选 ${state.facets.total} / 共 ${globalTotal} 册`;
+    } else if (state.facets) {
+      badge.textContent = `共 ${state.facets.total} 册 · 已整理 ${state.facets.organized}`;
+    } else if (state.stats) {
+      badge.textContent = `共 ${globalTotal} 册 · 已整理 ${globalOrg}`;
+    }
+  }
+
+  function applyFacetCountsToDom(facets) {
+    if (!facets) return;
+    state.facets = facets;
+    $("stat-total").textContent = facets.total ?? 0;
+    if ($("stat-status-all")) $("stat-status-all").textContent = facets.total ?? 0;
+    if ($("stat-ext-all")) $("stat-ext-all").textContent = facets.total ?? 0;
+    $("stat-organized").textContent = facets.organized ?? 0;
+    $("stat-unorganized").textContent = facets.unorganized ?? 0;
+    $("stat-unread").textContent = facets.unread ?? 0;
+    $("stat-reading").textContent = facets.reading ?? 0;
+    $("stat-finished").textContent = facets.finished ?? 0;
+    $("stat-dropped").textContent = facets.dropped ?? 0;
+    $("stat-txt").textContent = facets.txt_count ?? 0;
+    $("stat-docx").textContent = facets.docx_count ?? 0;
+    $("stat-doc").textContent = facets.doc_count ?? 0;
+    $("stat-favorites").textContent = facets.favorites ?? 0;
+    $("stat-untagged").textContent = facets.untagged ?? 0;
+    syncSummaryBadge();
+  }
+
   function applyStatsToDom(stats) {
     if (!stats) return;
     state.stats = stats;
     if (stats.version) {
       $("app-version-badge").textContent = `v${stats.version}`;
     }
-    $("library-summary-badge").textContent = `共 ${stats.total} 册 · 已整理 ${stats.organized}`;
-    $("stat-total").textContent = stats.total;
-    $("stat-organized").textContent = stats.organized;
-    $("stat-unorganized").textContent = stats.unorganized;
-    $("stat-unread").textContent = stats.unread;
-    $("stat-reading").textContent = stats.reading;
-    $("stat-finished").textContent = stats.finished;
-    $("stat-dropped").textContent = stats.dropped;
-    $("stat-txt").textContent = stats.txt_count ?? 0;
-    $("stat-docx").textContent = stats.docx_count ?? 0;
-    $("stat-doc").textContent = stats.doc_count ?? 0;
-    $("stat-favorites").textContent = stats.favorites;
-    $("stat-untagged").textContent = stats.untagged;
-
     const ruleCount = stats.exclude_rule_count ?? 0;
     $("label-exclusions-btn").textContent = ruleCount > 0 ? `排除规则 (${ruleCount})` : "排除规则";
+
+    if (!hasActiveFilters() && !state.facets) {
+      applyFacetCountsToDom(stats);
+    } else {
+      syncSummaryBadge();
+    }
   }
 
   async function loadStats() {
@@ -359,13 +427,15 @@
       banner.classList.remove("hidden");
       dismissBtn.classList.remove("hidden");
       const modeText = r.mode === "force" ? "强制重扫完成" : "增量扫描完成";
-      const pruneParts = [];
-      if (r.pruned_dirs > 0) pruneParts.push(`剪枝目录 ${r.pruned_dirs}`);
-      if (r.skipped_excluded_files > 0) pruneParts.push(`排除文件 ${r.skipped_excluded_files}`);
-      const pruneSuffix = pruneParts.length ? ` · ${pruneParts.join(" / ")}` : "";
+      const extraParts = [];
+      if (r.auto_tagged_books > 0) extraParts.push(`自动提取标签 ${r.auto_tagged_books} 册`);
+      if (r.skipped_empty_files > 0) extraParts.push(`跳过空文件 ${r.skipped_empty_files} 个`);
+      if (r.pruned_dirs > 0) extraParts.push(`剪枝目录 ${r.pruned_dirs}`);
+      if (r.skipped_excluded_files > 0) extraParts.push(`排除文件 ${r.skipped_excluded_files}`);
+      const extraSuffix = extraParts.length ? ` · ${extraParts.join(" / ")}` : "";
 
       titleEl.textContent = `${modeText}（耗时 ${r.duration_ms ?? 0} ms）`;
-      detailEl.textContent = `有效书目 ${r.total_on_disk} 册 · 新增 ${r.added} · 改名/移动保留 ${r.relinked} · 变更更新 ${r.updated} · 未变跳过 ${r.unchanged}${pruneSuffix}`;
+      detailEl.textContent = `有效书目 ${r.total_on_disk} 册 · 新增 ${r.added} · 改名/移动保留 ${r.relinked} · 变更更新 ${r.updated} · 未变跳过 ${r.unchanged}${extraSuffix}`;
       fillEl.style.width = "100%";
     }
   }
@@ -427,6 +497,13 @@
       const data = await apiRequest(`/api/books?${params.toString()}`);
       state.books = data.items || [];
       state.totalBooks = data.total || 0;
+      if (data.facets) {
+        applyFacetCountsToDom(data.facets);
+      }
+      if (data.tag_counts) {
+        state.tagCounts = data.tag_counts;
+        renderTagFilterBar();
+      }
       renderBookshelf();
       updateResetFiltersButton();
     } catch (err) {
@@ -477,9 +554,13 @@
         const isExc = state.filters.excludeTags.has(tag.id);
         const cls = isInc ? "tag-chip state-include" : isExc ? "tag-chip state-exclude" : "tag-chip";
         const sym = isInc ? "+ " : isExc ? "− " : "";
+        const dynamicCount =
+          state.tagCounts !== null && state.tagCounts !== undefined
+            ? state.tagCounts[tag.id] ?? state.tagCounts[String(tag.id)] ?? 0
+            : tag.book_count ?? 0;
         return `<button type="button" class="${cls}" data-filter-tag-id="${tag.id}" title="单击包含(AND)，再点排除(NOT)">
           ${formatTagChipHtml(tag, sym)}
-          <small style="opacity:0.72">(${tag.book_count ?? 0})</small>
+          <small style="opacity:0.72">(${dynamicCount})</small>
         </button>`;
       })
       .join("");
@@ -595,10 +676,7 @@
 
   // --- Quick Single-Book Mutations ---
   async function toggleBookOrganized(bookId) {
-    const book =
-      (state.reader.active && state.reader.book && state.reader.book.id === bookId
-        ? state.reader.book
-        : null) || state.books.find((b) => b.id === bookId);
+    const book = findKnownBookById(bookId);
     if (!book) return;
 
     const nextVal = !book.organized;
@@ -609,6 +687,9 @@
       });
       syncUpdatedBookInState(res.book);
       loadStats();
+      if (!state.reader.active && !state.roam.active) {
+        loadBooks();
+      }
       showToast(nextVal ? "已标记为「已整理」" : "已设为「待整理」");
     } catch (err) {
       showToast(err.message);
@@ -623,6 +704,9 @@
       });
       syncUpdatedBookInState(res.book);
       loadStats();
+      if (!state.reader.active && !state.roam.active) {
+        loadBooks();
+      }
       showToast(`阅读状态已设为「${STATUS_LABELS[newStatus] || newStatus}」`);
     } catch (err) {
       showToast(err.message);
@@ -630,10 +714,7 @@
   }
 
   async function toggleBookFavorite(bookId) {
-    const book =
-      (state.reader.active && state.reader.book && state.reader.book.id === bookId
-        ? state.reader.book
-        : null) || state.books.find((b) => b.id === bookId);
+    const book = findKnownBookById(bookId);
     if (!book) return;
 
     const nextFav = !book.is_favorite;
@@ -644,6 +725,9 @@
       });
       syncUpdatedBookInState(res.book);
       loadStats();
+      if (!state.reader.active && !state.roam.active) {
+        loadBooks();
+      }
     } catch (err) {
       showToast(err.message);
     }
@@ -659,6 +743,21 @@
         progress: updatedBook.progress || oldProgress,
       };
       renderBookshelf();
+    }
+    const rIdx = state.roam.items.findIndex((b) => b.id === updatedBook.id);
+    if (rIdx >= 0) {
+      const prevRoam = state.roam.items[rIdx];
+      state.roam.items[rIdx] = {
+        ...prevRoam,
+        ...updatedBook,
+        progress: updatedBook.progress || prevRoam.progress,
+        preview_paragraphs: prevRoam.preview_paragraphs,
+        preview_text: prevRoam.preview_text,
+        char_estimate: prevRoam.char_estimate,
+      };
+      if (state.roam.active) {
+        refreshSingleRoamCardDom(updatedBook.id);
+      }
     }
     if (state.reader.active && state.reader.book && state.reader.book.id === updatedBook.id) {
       state.reader.book = {
@@ -746,7 +845,7 @@
   }
 
   function openQuickExcludeModal(bookId) {
-    const book = state.books.find((b) => b.id === bookId);
+    const book = findKnownBookById(bookId);
     if (!book) return;
     state.quickExcludeBook = book;
 
@@ -794,6 +893,18 @@
       applyStatsToDom(res.stats);
       await Promise.all([loadTags(), loadBooks()]);
 
+      if (state.roam.active) {
+        state.roam.items = state.roam.items.filter((item) => {
+          if (isFolder) return item.folder_rel !== book.folder_rel;
+          return item.id !== book.id;
+        });
+        state.roam.poolTotal = Math.max(0, state.roam.poolTotal - 1);
+        renderAllRoamSlides();
+        if (state.roam.items.length < 3) {
+          fetchAndAppendRoamBatch(false);
+        }
+      }
+
       const countAffected = purge
         ? res.applied?.purged ?? 0
         : res.applied?.newly_hidden ?? 0;
@@ -815,32 +926,70 @@
     $(id).classList.add("hidden");
   }
 
+  function updateTagMergeControls() {
+    const validIds = new Set(state.tags.map((t) => t.id));
+    Array.from(state.mergeSourceTagIds).forEach((id) => {
+      if (!validIds.has(id)) state.mergeSourceTagIds.delete(id);
+    });
+
+    const countEl = $("merge-source-count");
+    const targetSel = $("select-merge-target");
+    const mergeBtn = $("btn-merge-tags");
+    const mergePanel = $("tag-merge-panel");
+    if (!countEl || !targetSel || !mergeBtn || !mergePanel) return;
+
+    mergePanel.classList.toggle("hidden", state.tags.length < 2);
+    countEl.textContent = String(state.mergeSourceTagIds.size);
+
+    const prevTarget = Number(targetSel.value) || 0;
+    const candidateTargets = state.tags.filter((t) => !state.mergeSourceTagIds.has(t.id));
+    targetSel.innerHTML =
+      '<option value="">选择目标标签...</option>' +
+      candidateTargets
+        .map(
+          (t) =>
+            `<option value="${t.id}" ${t.id === prevTarget ? "selected" : ""}>${escapeHtml(t.name)} (${
+              t.book_count ?? 0
+            })</option>`
+        )
+        .join("");
+
+    const selectedTarget = Number(targetSel.value) || 0;
+    mergeBtn.disabled = state.mergeSourceTagIds.size === 0 || selectedTarget <= 0;
+  }
+
   function renderTagManagerModal() {
     const listEl = $("tag-manager-list");
+    updateTagMergeControls();
+
     if (!state.tags.length) {
       listEl.innerHTML = '<p class="muted-text">当前尚无标签，可在上方输入框创建（大小写自动合并，如 题材:科幻）。</p>';
       return;
     }
 
     listEl.innerHTML = state.tags
-      .map(
-        (t) => `
+      .map((t) => {
+        const checked = state.mergeSourceTagIds.has(t.id) ? "checked" : "";
+        return `
         <div class="tag-manager-item">
-          <div>
-            <strong>${escapeHtml(t.name)}</strong>
-            <span class="muted-text">（关联 ${t.book_count ?? 0} 册）</span>
-          </div>
-          <div style="display:flex;gap:6px;">
-            <button type="button" class="btn btn-sm btn-surface" data-rename-tag="${t.id}" data-tag-name="${escapeHtml(t.name)}">改名/合并</button>
+          <label class="tag-merge-check-wrap">
+            <input type="checkbox" class="batch-checkbox" style="margin-top:0" data-merge-src-tag="${t.id}" ${checked} />
+            <span>
+              <strong>${escapeHtml(t.name)}</strong>
+              <span class="muted-text">（关联 ${t.book_count ?? 0} 册）</span>
+            </span>
+          </label>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button type="button" class="btn btn-sm btn-surface" data-rename-tag="${t.id}" data-tag-name="${escapeHtml(t.name)}">改名</button>
             <button type="button" class="btn btn-sm btn-danger-outline" data-delete-tag="${t.id}">删除</button>
           </div>
-        </div>`
-      )
+        </div>`;
+      })
       .join("");
   }
 
   function openEditBookModal(bookId) {
-    const book = state.books.find((b) => b.id === bookId);
+    const book = findKnownBookById(bookId);
     if (!book) return;
 
     $("edit-book-id").value = String(book.id);
@@ -904,9 +1053,290 @@
   }
 
   // =========================================================
-  // Mobile Eye-Care Reader, In-App Back, Bottom Sheet & Same-Page Bookmark Toggle
+  // Immersive Vertical Snap-Scroll Random Roam View
   // =========================================================
-  async function openBookInReader(bookId) {
+  function describeActiveFiltersSummary() {
+    const f = state.filters;
+    const parts = [];
+    if (f.q.trim()) parts.push(`关键词「${f.q.trim()}」`);
+    if (f.organized === "true") parts.push("已整理");
+    if (f.organized === "false") parts.push("待整理");
+    if (f.readingStatus !== "all") parts.push(STATUS_LABELS[f.readingStatus] || f.readingStatus);
+    if (f.ext !== "all") parts.push(f.ext.toUpperCase().replace(".", ""));
+    if (f.favorite) parts.push("仅收藏");
+    if (f.untagged) parts.push("未打标");
+    if (f.minRating > 0) parts.push(`${f.minRating}★+`);
+
+    const tagMap = new Map(state.tags.map((t) => [t.id, t.display_name || t.name]));
+    f.includeTags.forEach((tid) => {
+      if (tagMap.has(tid)) parts.push(`+${tagMap.get(tid)}`);
+    });
+    f.excludeTags.forEach((tid) => {
+      if (tagMap.has(tid)) parts.push(`−${tagMap.get(tid)}`);
+    });
+
+    return parts.length
+      ? `联动筛选：${parts.join(" · ")} · 上下滑动切换`
+      : "全库随机漫游 · 手指上下滑动或方向键切换不同小说";
+  }
+
+  async function openRoamView() {
+    state.roam.active = true;
+    state.roam.items = [];
+    state.roam.seenIds.clear();
+    state.roam.currentIndex = 0;
+
+    if (!window.history.state || window.history.state.novelReaderView !== "roam") {
+      window.history.pushState({ novelReaderView: "roam" }, "", "#roam");
+    }
+
+    $("bookshelf-view").classList.add("hidden");
+    $("reader-view").classList.add("hidden");
+    $("roam-view").classList.remove("hidden");
+    $("roam-filter-hint").textContent = describeActiveFiltersSummary();
+    $("roam-feed").innerHTML = "";
+
+    applyVisualPrefs();
+    await fetchAndAppendRoamBatch(true);
+  }
+
+  function closeRoamToBookshelf() {
+    if (!state.roam.active) return;
+    state.roam.active = false;
+    $("roam-view").classList.add("hidden");
+    $("bookshelf-view").classList.remove("hidden");
+
+    const cleanUrl = window.location.pathname + window.location.search;
+    window.history.replaceState({ novelReaderView: "bookshelf" }, "", cleanUrl);
+
+    applyVisualPrefs();
+    refreshAllBookshelfData();
+  }
+
+  async function fetchAndAppendRoamBatch(resetFeed = false) {
+    if (state.roam.loading) return;
+    state.roam.loading = true;
+
+    if (resetFeed) {
+      state.roam.items = [];
+      state.roam.seenIds.clear();
+      state.roam.currentIndex = 0;
+      $("roam-feed").innerHTML = "";
+    }
+
+    const f = state.filters;
+    const params = new URLSearchParams({
+      q: f.q,
+      organized: f.organized,
+      reading_status: f.readingStatus,
+      ext: f.ext,
+      favorite: String(f.favorite),
+      untagged: String(f.untagged),
+      min_rating: String(f.minRating),
+      include_tags: Array.from(f.includeTags).join(","),
+      exclude_tags: Array.from(f.excludeTags).join(","),
+      exclude_ids: Array.from(state.roam.seenIds).slice(-240).join(","),
+      limit: "6",
+      preview_chars: "480",
+      simplified: String(isSimplifiedActive()),
+      mode: activeOpenccMode(),
+    });
+
+    try {
+      const data = await apiRequest(`/api/books/roam?${params.toString()}`);
+      state.roam.poolTotal = data.pool_total || 0;
+      $("roam-pool-badge").textContent = `漫游池 ${state.roam.poolTotal} 册`;
+      $("roam-filter-hint").textContent = describeActiveFiltersSummary();
+
+      const incoming = data.items || [];
+      if (state.roam.poolTotal === 0 || (!incoming.length && !state.roam.items.length)) {
+        $("roam-feed").classList.add("hidden");
+        $("roam-empty-state").classList.remove("hidden");
+        return;
+      }
+
+      $("roam-empty-state").classList.add("hidden");
+      $("roam-feed").classList.remove("hidden");
+
+      const feedEl = $("roam-feed");
+      const startIndex = state.roam.items.length;
+      incoming.forEach((item, offset) => {
+        state.roam.items.push(item);
+        state.roam.seenIds.add(item.id);
+        const slideEl = document.createElement("section");
+        slideEl.className = "roam-slide";
+        slideEl.dataset.roamSlideIdx = String(startIndex + offset);
+        slideEl.dataset.roamBookId = String(item.id);
+        slideEl.innerHTML = buildRoamCardInnerHtml(item, startIndex + offset);
+        feedEl.appendChild(slideEl);
+      });
+
+      if (resetFeed) {
+        feedEl.scrollTop = 0;
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.roam.loading = false;
+    }
+  }
+
+  function buildRoamCardInnerHtml(book, seqIdx) {
+    const orgClass = book.organized ? "organized-switch-btn is-organized" : "organized-switch-btn";
+    const orgText = book.organized ? "✓ 已整理" : "待整理";
+    const authorText = book.display_author ? `作者：${escapeHtml(book.display_author)} · ` : "";
+    const folderText = book.folder_rel ? `${escapeHtml(book.folder_rel)} · ` : "";
+    const wordsText = formatWordEstimate(book.char_estimate);
+    const chapText = book.chapter_count > 0 ? ` · ${book.chapter_count} 章` : "";
+
+    const attachedIds = new Set((book.tags || []).map((t) => t.id));
+    const currentTagsHtml = (book.tags || []).length
+      ? (book.tags || [])
+          .map(
+            (t) =>
+              `<button type="button" class="tag-chip state-include" data-roam-detach-tag="${t.id}" data-roam-book="${book.id}" title="点击移除该标签">
+                ${formatTagChipHtml(t)} <span>×</span>
+              </button>`
+          )
+          .join("")
+      : '<span class="muted-text">暂未打标</span>';
+
+    const candidateQuickTags = state.tags.filter((t) => !attachedIds.has(t.id)).slice(0, 6);
+    const quickPickHtml = candidateQuickTags
+      .map(
+        (t) =>
+          `<button type="button" class="tag-chip" data-roam-attach-tag="${t.id}" data-roam-book="${book.id}" title="一键打标">
+            ${formatTagChipHtml(t, "+ ")}
+          </button>`
+      )
+      .join("");
+
+    const previewParas = book.preview_paragraphs || [];
+    const previewHtml = previewParas.length
+      ? previewParas.map((p) => `<p>${escapeHtml(p)}</p>`).join("")
+      : '<p class="muted-text">（暂无可预览正文段落，点击下方「开始阅读」直接打开全文）</p>';
+
+    const readBtnLabel =
+      book.progress && book.progress.overall_percent > 0
+        ? `继续阅读 (${book.progress.overall_percent}%)`
+        : "开始阅读";
+
+    return `
+      <article class="roam-card" data-roam-card="${book.id}">
+        <div class="roam-card-header">
+          <div style="min-width:0;flex:1;">
+            <div class="roam-seq-line">
+              <span class="roam-seq-pill">漫游 #${seqIdx + 1}</span>
+              <span class="ext-badge">${escapeHtml(book.ext.replace(".", ""))}</span>
+              <span>${folderText}${authorText}${wordsText ? `${wordsText} · ` : ""}${formatBytes(book.file_size)}${chapText}</span>
+            </div>
+            <h2 class="roam-book-title">${escapeHtml(book.display_title || book.title)}</h2>
+          </div>
+
+          <div class="roam-header-controls">
+            <select class="status-badge-select" data-status-tone="${book.reading_status}" data-roam-status="${book.id}" aria-label="阅读状态">
+              <option value="unread" ${book.reading_status === "unread" ? "selected" : ""}>未读</option>
+              <option value="reading" ${book.reading_status === "reading" ? "selected" : ""}>在读</option>
+              <option value="finished" ${book.reading_status === "finished" ? "selected" : ""}>已读</option>
+              <option value="dropped" ${book.reading_status === "dropped" ? "selected" : ""}>弃读</option>
+            </select>
+            <button type="button" class="${orgClass}" data-roam-toggle-org="${book.id}">
+              ${orgText}
+            </button>
+          </div>
+        </div>
+
+        <div class="roam-tags-panel">
+          <div class="roam-tags-top">
+            <div class="tag-capsule-wrap">${currentTagsHtml}</div>
+            <form class="roam-tag-inline-form" data-roam-tag-form="${book.id}">
+              <input type="text" class="input" maxlength="48" placeholder="快捷打 Tag（大小写归一）" />
+              <button type="submit" class="btn btn-sm btn-surface">+ 打标</button>
+            </form>
+          </div>
+          ${quickPickHtml ? `<div class="tag-capsule-wrap">${quickPickHtml}</div>` : ""}
+        </div>
+
+        <div class="roam-preview-box">
+          ${previewHtml}
+        </div>
+
+        <div class="roam-card-footer">
+          <button type="button" class="btn btn-primary roam-cta-read" data-roam-open-reader="${book.id}">
+            ${readBtnLabel}
+          </button>
+          <div class="roam-secondary-btns">
+            <button type="button" class="btn btn-surface btn-sm ${book.is_favorite ? "fav-active" : ""}" data-roam-toggle-fav="${book.id}">
+              ${book.is_favorite ? "★ 已收藏" : "☆ 收藏"}
+            </button>
+            <button type="button" class="btn btn-surface btn-sm" data-roam-edit-book="${book.id}">
+              编辑
+            </button>
+            <button type="button" class="btn btn-danger-outline btn-sm" data-roam-exclude-book="${book.id}">
+              排除
+            </button>
+          </div>
+        </div>
+      </article>`;
+  }
+
+  function renderAllRoamSlides() {
+    const feedEl = $("roam-feed");
+    $("roam-pool-badge").textContent = `漫游池 ${state.roam.poolTotal} 册`;
+    if (!state.roam.items.length) {
+      feedEl.innerHTML = "";
+      feedEl.classList.add("hidden");
+      $("roam-empty-state").classList.remove("hidden");
+      return;
+    }
+    $("roam-empty-state").classList.add("hidden");
+    feedEl.classList.remove("hidden");
+    feedEl.innerHTML = state.roam.items
+      .map(
+        (item, idx) =>
+          `<section class="roam-slide" data-roam-slide-idx="${idx}" data-roam-book-id="${item.id}">${buildRoamCardInnerHtml(
+            item,
+            idx
+          )}</section>`
+      )
+      .join("");
+  }
+
+  function refreshSingleRoamCardDom(bookId) {
+    const feedEl = $("roam-feed");
+    if (!feedEl) return;
+    state.roam.items.forEach((item, idx) => {
+      if (item.id === bookId) {
+        const slide = feedEl.querySelector(`.roam-slide[data-roam-slide-idx="${idx}"]`);
+        if (slide) {
+          slide.innerHTML = buildRoamCardInnerHtml(item, idx);
+        }
+      }
+    });
+  }
+
+  async function snapRoamDelta(delta) {
+    if (!state.roam.active || !state.roam.items.length) return;
+    const feedEl = $("roam-feed");
+    const slideH = Math.max(1, feedEl.clientHeight);
+    const currIdx = Math.round(feedEl.scrollTop / slideH);
+    const targetIdx = Math.max(0, currIdx + delta);
+
+    if (targetIdx >= state.roam.items.length - 1 && !state.roam.loading) {
+      await fetchAndAppendRoamBatch(false);
+    }
+
+    const clampedIdx = Math.min(state.roam.items.length - 1, targetIdx);
+    const targetSlide = feedEl.querySelector(`.roam-slide[data-roam-slide-idx="${clampedIdx}"]`);
+    if (targetSlide) {
+      targetSlide.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  // =========================================================
+  // Mobile Eye-Care Reader, Continuous Cross-Chapter Scroll, In-App Back & Bookmark Toggle
+  // =========================================================
+  async function openBookInReader(bookId, openedFrom = "bookshelf") {
     try {
       const params = new URLSearchParams({
         simplified: String(isSimplifiedActive()),
@@ -915,6 +1345,7 @@
       const tocData = await apiRequest(`/api/books/${bookId}/toc?${params.toString()}`);
 
       state.reader.active = true;
+      state.reader.openedFrom = openedFrom;
       state.reader.book = tocData.book;
       state.reader.chapters = tocData.chapters || [];
       state.reader.bookmarks = tocData.bookmarks || [];
@@ -922,11 +1353,13 @@
       state.reader.activePanel = null;
 
       if (!window.history.state || window.history.state.novelReaderView !== "reader") {
-        window.history.pushState({ novelReaderView: "reader", bookId }, "", "#reader");
+        window.history.pushState({ novelReaderView: "reader", bookId, openedFrom }, "", "#reader");
       }
 
       $("bookshelf-view").classList.add("hidden");
+      $("roam-view").classList.add("hidden");
       $("reader-view").classList.remove("hidden");
+      $("btn-reader-back-roam").classList.toggle("hidden", openedFrom !== "roam");
       closeReaderCalloutMenu();
       applyVisualPrefs();
 
@@ -948,8 +1381,10 @@
     if (!state.reader.active) return;
     flushReadingProgressNow();
     state.reader.active = false;
+    state.roam.active = false;
     closeReaderCalloutMenu();
     $("reader-view").classList.add("hidden");
+    $("roam-view").classList.add("hidden");
     $("bookshelf-view").classList.remove("hidden");
 
     const cleanUrl = window.location.pathname + window.location.search;
@@ -959,6 +1394,19 @@
     refreshAllBookshelfData();
   }
 
+  function closeReaderToRoam() {
+    if (!state.reader.active) return;
+    flushReadingProgressNow();
+    state.reader.active = false;
+    state.roam.active = true;
+    closeReaderCalloutMenu();
+    $("reader-view").classList.add("hidden");
+    $("bookshelf-view").classList.add("hidden");
+    $("roam-view").classList.remove("hidden");
+    window.history.replaceState({ novelReaderView: "roam" }, "", "#roam");
+    applyVisualPrefs();
+  }
+
   function syncReaderModeContainers() {
     const isPaged = state.prefs.pageMode === "paginated";
     $("reader-scroll-container").classList.toggle("hidden", isPaged);
@@ -966,12 +1414,239 @@
 
     if (state.reader.active && state.reader.chapterData) {
       if (isPaged) {
+        renderPagedChapterDom(state.reader.chapterData);
         requestAnimationFrame(() => {
           recalculatePagination(getCurrentPositionRatio());
         });
       } else {
+        ensureReaderStreamObserver();
         updateReaderStatusStrip();
       }
+    }
+  }
+
+  function buildChapterBlockHtml(chData, isAppended = false) {
+    const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
+    const totalCh = Math.max(1, chData.chapter_count || state.reader.chapters.length);
+    const paragraphsHtml = (chData.paragraphs || [])
+      .map((p, idx) => `<p data-ch-idx="${chData.index}" data-p-idx="${idx}">${escapeHtml(p)}</p>`)
+      .join("");
+
+    const topMetaHtml = isAppended
+      ? `<span class="chapter-divider-pill">连读下一章 · 第 ${chData.index + 1} / ${totalCh} 章</span>`
+      : `<p class="chapter-book-caption">${escapeHtml(bookTitle)}</p>`;
+
+    return `
+      <section class="chapter-block" data-chapter-block="${chData.index}">
+        <header class="chapter-header">
+          ${topMetaHtml}
+          <h2 class="chapter-heading">${escapeHtml(chData.title)}</h2>
+        </header>
+        <div class="chapter-content">
+          ${paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>'}
+        </div>
+      </section>`;
+  }
+
+  function renderPagedChapterDom(chData) {
+    const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
+    const paragraphsHtml = (chData.paragraphs || [])
+      .map((p, idx) => `<p data-ch-idx="${chData.index}" data-p-idx="${idx}">${escapeHtml(p)}</p>`)
+      .join("");
+
+    $("paged-top-caption").textContent = `${bookTitle} · ${chData.title}`;
+    $("paged-columns").innerHTML =
+      `<h2 class="paged-chapter-title">${escapeHtml(chData.title)}</h2>` +
+      (paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>');
+  }
+
+  function updateScrollStreamControls() {
+    const totalCh = Math.max(1, state.reader.chapters.length);
+    const prevWrap = $("scroll-prev-loader");
+    if (prevWrap) {
+      prevWrap.classList.toggle("hidden", state.reader.minLoadedChapter <= 0);
+    }
+    const hintEl = $("scroll-stream-hint");
+    if (hintEl) {
+      if (state.reader.loadingNextChapter) {
+        hintEl.textContent = "正在自动加载下一章...";
+      } else if (state.reader.maxLoadedChapter >= totalCh - 1) {
+        hintEl.textContent = "已加载至全书最后一章";
+      } else {
+        hintEl.textContent = `继续下滑自动连读第 ${state.reader.maxLoadedChapter + 2} / ${totalCh} 章`;
+      }
+    }
+    $("btn-scroll-prev-chapter").disabled = state.reader.chapterIndex <= 0;
+    $("btn-scroll-next-chapter").disabled = state.reader.chapterIndex >= totalCh - 1;
+  }
+
+  function ensureReaderStreamObserver() {
+    if (state.reader.streamObserver || typeof IntersectionObserver === "undefined") return;
+    const scroller = $("reader-scroll-container");
+    const sentinel = $("scroll-bottom-sentinel");
+    if (!scroller || !sentinel) return;
+
+    state.reader.streamObserver = new IntersectionObserver(
+      (entries) => {
+        if (!state.reader.active || state.prefs.pageMode !== "scroll") return;
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            appendNextChapterInStream();
+            break;
+          }
+        }
+      },
+      {
+        root: scroller,
+        rootMargin: "0px 0px 460px 0px",
+      }
+    );
+    state.reader.streamObserver.observe(sentinel);
+  }
+
+  async function appendNextChapterInStream() {
+    if (!state.reader.active || !state.reader.book || state.prefs.pageMode !== "scroll") return;
+    if (state.reader.loadingNextChapter) return;
+
+    const totalCh = Math.max(1, state.reader.chapters.length);
+    const nextIdx = state.reader.maxLoadedChapter + 1;
+    if (nextIdx >= totalCh) {
+      updateScrollStreamControls();
+      return;
+    }
+
+    const activeBookId = state.reader.book.id;
+    state.reader.loadingNextChapter = true;
+    updateScrollStreamControls();
+
+    try {
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const chData = await apiRequest(
+        `/api/books/${activeBookId}/chapters/${nextIdx}?${params.toString()}`
+      );
+      if (!state.reader.active || !state.reader.book || state.reader.book.id !== activeBookId) return;
+      if (state.reader.loadedChapters.has(chData.index)) return;
+
+      const scroller = $("reader-scroll-container");
+      const streamEl = $("reader-scroll-stream");
+      streamEl.insertAdjacentHTML("beforeend", buildChapterBlockHtml(chData, true));
+      state.reader.loadedChapters.set(chData.index, chData);
+      state.reader.maxLoadedChapter = Math.max(state.reader.maxLoadedChapter, chData.index);
+
+      // Trim oldest off-screen top chapters beyond MAX_STREAM_CHAPTERS to keep mobile DOM/RAM lightweight
+      while (streamEl.children.length > MAX_STREAM_CHAPTERS) {
+        const firstBlock = streamEl.firstElementChild;
+        if (!firstBlock) break;
+        const blockBottom = firstBlock.offsetTop + firstBlock.offsetHeight;
+        if (blockBottom >= scroller.scrollTop - 260) {
+          break;
+        }
+        const removedIdx = Number(firstBlock.dataset.chapterBlock);
+        const beforeHeight = scroller.scrollHeight;
+        firstBlock.remove();
+        state.reader.loadedChapters.delete(removedIdx);
+        const remainingFirst = streamEl.firstElementChild;
+        if (remainingFirst) {
+          state.reader.minLoadedChapter = Number(remainingFirst.dataset.chapterBlock);
+        }
+        const deltaH = beforeHeight - scroller.scrollHeight;
+        if (deltaH > 0) {
+          scroller.scrollTop = Math.max(0, scroller.scrollTop - deltaH);
+        }
+      }
+    } catch (_err) {
+      // Non-intrusive retry on next scroll
+    } finally {
+      state.reader.loadingNextChapter = false;
+      updateScrollStreamControls();
+    }
+  }
+
+  async function prependPrevChapterInStream() {
+    if (!state.reader.active || !state.reader.book || state.prefs.pageMode !== "scroll") return;
+    if (state.reader.loadingPrevChapter || state.reader.minLoadedChapter <= 0) return;
+
+    const prevIdx = state.reader.minLoadedChapter - 1;
+    const activeBookId = state.reader.book.id;
+    state.reader.loadingPrevChapter = true;
+
+    try {
+      const params = new URLSearchParams({
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const chData = await apiRequest(
+        `/api/books/${activeBookId}/chapters/${prevIdx}?${params.toString()}`
+      );
+      if (!state.reader.active || !state.reader.book || state.reader.book.id !== activeBookId) return;
+      if (state.reader.loadedChapters.has(chData.index)) return;
+
+      const scroller = $("reader-scroll-container");
+      const streamEl = $("reader-scroll-stream");
+      const prevHeight = scroller.scrollHeight;
+      const prevScrollTop = scroller.scrollTop;
+
+      streamEl.insertAdjacentHTML("afterbegin", buildChapterBlockHtml(chData, false));
+      state.reader.loadedChapters.set(chData.index, chData);
+      state.reader.minLoadedChapter = chData.index;
+
+      const addedHeight = scroller.scrollHeight - prevHeight;
+      scroller.scrollTop = prevScrollTop + Math.max(0, addedHeight);
+      syncActiveChapterFromScroll();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.reader.loadingPrevChapter = false;
+      updateScrollStreamControls();
+    }
+  }
+
+  function getActiveScrollChapterBlock() {
+    const scroller = $("reader-scroll-container");
+    const streamEl = $("reader-scroll-stream");
+    if (!scroller || !streamEl) return null;
+    const blocks = streamEl.querySelectorAll(".chapter-block");
+    if (!blocks.length) return null;
+
+    const scrollerRect = scroller.getBoundingClientRect();
+    const anchorY = scrollerRect.top + Math.min(140, scrollerRect.height * 0.28);
+    let chosen = blocks[0];
+    for (const blk of blocks) {
+      const rect = blk.getBoundingClientRect();
+      if (rect.top <= anchorY) {
+        chosen = blk;
+      } else {
+        break;
+      }
+    }
+    return chosen;
+  }
+
+  function syncActiveChapterFromScroll() {
+    if (!state.reader.active || state.prefs.pageMode !== "scroll") return;
+    const activeBlock = getActiveScrollChapterBlock();
+    if (!activeBlock) return;
+
+    const activeIdx = Number(activeBlock.dataset.chapterBlock);
+    const chData = state.reader.loadedChapters.get(activeIdx);
+    if (chData && activeIdx !== state.reader.chapterIndex) {
+      state.reader.chapterIndex = activeIdx;
+      state.reader.chapterData = chData;
+      const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
+      $("callout-book-title").textContent = bookTitle;
+      $("callout-chapter-title").textContent = chData.title;
+      $("strip-chapter-name").textContent = chData.title;
+      renderTocList();
+      updateScrollStreamControls();
+    }
+
+    const scroller = $("reader-scroll-container");
+    const distFromBottom = scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight);
+    if (distFromBottom < 460) {
+      appendNextChapterInStream();
     }
   }
 
@@ -991,10 +1666,24 @@
 
       state.reader.chapterIndex = chData.index;
       state.reader.chapterData = chData;
+      state.reader.loadedChapters.clear();
+      state.reader.loadedChapters.set(chData.index, chData);
+      state.reader.minLoadedChapter = chData.index;
+      state.reader.maxLoadedChapter = chData.index;
+      state.reader.loadingNextChapter = false;
+      state.reader.loadingPrevChapter = false;
 
-      renderChapterContent(chData);
+      const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
+      $("reader-scroll-stream").innerHTML = buildChapterBlockHtml(chData, false);
+      renderPagedChapterDom(chData);
+      $("callout-book-title").textContent = bookTitle;
+      $("callout-chapter-title").textContent = chData.title;
+      $("strip-chapter-name").textContent = chData.title;
+
+      updateScrollStreamControls();
       renderTocList();
       updateCalloutProgressDock();
+      ensureReaderStreamObserver();
 
       if (state.prefs.pageMode === "paginated") {
         requestAnimationFrame(() => {
@@ -1013,8 +1702,9 @@
       } else {
         const scroller = $("reader-scroll-container");
         requestAnimationFrame(() => {
-          if (typeof options.paragraphIndex === "number" && options.paragraphIndex > 0) {
-            const pEl = scroller.querySelector(`[data-p-idx="${options.paragraphIndex}"]`);
+          const blockEl = scroller.querySelector(`.chapter-block[data-chapter-block="${chData.index}"]`);
+          if (typeof options.paragraphIndex === "number" && options.paragraphIndex > 0 && blockEl) {
+            const pEl = blockEl.querySelector(`[data-p-idx="${options.paragraphIndex}"]`);
             if (pEl) {
               pEl.scrollIntoView({ block: "start" });
             } else if (options.targetRatio) {
@@ -1030,33 +1720,15 @@
           updateReaderStatusStrip();
           syncBookmarkToggleVisualState();
           scheduleReadingProgressSave();
+
+          if (scroller.scrollHeight - scroller.clientHeight < 420) {
+            appendNextChapterInStream();
+          }
         });
       }
     } catch (err) {
       showToast(err.message);
     }
-  }
-
-  function renderChapterContent(chData) {
-    const bookTitle = state.reader.book ? state.reader.book.display_title || state.reader.book.title : "";
-    const paragraphsHtml = (chData.paragraphs || [])
-      .map((p, idx) => `<p data-p-idx="${idx}">${escapeHtml(p)}</p>`)
-      .join("");
-
-    $("scroll-book-title").textContent = bookTitle;
-    $("scroll-chapter-title").textContent = chData.title;
-    $("scroll-paragraphs").innerHTML = paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>';
-    $("btn-scroll-prev-chapter").disabled = chData.index <= 0;
-    $("btn-scroll-next-chapter").disabled = chData.index >= chData.chapter_count - 1;
-
-    $("paged-top-caption").textContent = `${bookTitle} · ${chData.title}`;
-    $("paged-columns").innerHTML =
-      `<h2 class="paged-chapter-title">${escapeHtml(chData.title)}</h2>` +
-      (paragraphsHtml || '<p class="muted-text">（本章无正文内容）</p>');
-
-    $("callout-book-title").textContent = bookTitle;
-    $("callout-chapter-title").textContent = chData.title;
-    $("strip-chapter-name").textContent = chData.title;
   }
 
   function recalculatePagination(targetRatio = 0, jumpToLast = false) {
@@ -1130,9 +1802,21 @@
       return state.reader.pageIndex / (state.reader.totalPages - 1);
     }
     const scroller = $("reader-scroll-container");
-    const maxScroll = scroller.scrollHeight - scroller.clientHeight;
-    if (maxScroll <= 0) return 0;
-    return Math.max(0, Math.min(1, scroller.scrollTop / maxScroll));
+    if (state.reader.loadedChapters.size <= 1) {
+      const maxScroll = scroller.scrollHeight - scroller.clientHeight;
+      if (maxScroll <= 0) return 0;
+      return Math.max(0, Math.min(1, scroller.scrollTop / maxScroll));
+    }
+
+    const activeBlock =
+      scroller.querySelector(`.chapter-block[data-chapter-block="${state.reader.chapterIndex}"]`) ||
+      getActiveScrollChapterBlock();
+    if (!activeBlock) return 0;
+
+    const anchorOffset = Math.min(140, scroller.clientHeight * 0.28);
+    const relScroll = scroller.scrollTop + anchorOffset - activeBlock.offsetTop;
+    const blockH = Math.max(1, activeBlock.offsetHeight);
+    return Math.max(0, Math.min(1, relScroll / blockH));
   }
 
   function getVisibleScrollParagraphRange() {
@@ -1140,7 +1824,11 @@
     const scrollerRect = scroller.getBoundingClientRect();
     const topEdge = scrollerRect.top + 28;
     const bottomEdge = scrollerRect.bottom - 36;
-    const pNodes = scroller.querySelectorAll("[data-p-idx]");
+    const activeBlock =
+      scroller.querySelector(`.chapter-block[data-chapter-block="${state.reader.chapterIndex}"]`) ||
+      getActiveScrollChapterBlock();
+    const scopeEl = activeBlock || scroller;
+    const pNodes = scopeEl.querySelectorAll("[data-p-idx]");
     let firstIdx = null;
     let lastIdx = null;
 
@@ -1207,8 +1895,8 @@
     }
 
     const scroller = $("reader-scroll-container");
-    const maxScroll = scroller.scrollHeight - scroller.clientHeight;
-    if (maxScroll <= 24) {
+    const activeBlock = scroller.querySelector(`.chapter-block[data-chapter-block="${chapIdx}"]`);
+    if (activeBlock && activeBlock.offsetHeight <= scroller.clientHeight * 0.85 && state.reader.loadedChapters.size <= 1) {
       return inChapter[0];
     }
 
@@ -1585,6 +2273,9 @@
       renderBookmarksList();
       await loadReaderChapter(state.reader.chapterIndex, { targetRatio: currentRatio });
       loadTags();
+    } else if (state.roam.active) {
+      await loadTags();
+      await fetchAndAppendRoamBatch(true);
     } else {
       await Promise.all([loadTags(), loadBooks()]);
     }
@@ -1594,12 +2285,27 @@
   // Event Listeners Binding
   // =========================================================
   function bindEvents() {
-    window.addEventListener("popstate", () => {
+    window.addEventListener("popstate", (e) => {
+      const targetView = e.state && e.state.novelReaderView ? e.state.novelReaderView : "bookshelf";
       if (state.reader.active) {
         flushReadingProgressNow();
         state.reader.active = false;
         closeReaderCalloutMenu();
         $("reader-view").classList.add("hidden");
+        if (targetView === "roam" && state.roam.items.length > 0) {
+          state.roam.active = true;
+          $("roam-view").classList.remove("hidden");
+          applyVisualPrefs();
+          return;
+        }
+        state.roam.active = false;
+        $("roam-view").classList.add("hidden");
+        $("bookshelf-view").classList.remove("hidden");
+        applyVisualPrefs();
+        refreshAllBookshelfData();
+      } else if (state.roam.active && targetView !== "roam") {
+        state.roam.active = false;
+        $("roam-view").classList.add("hidden");
         $("bookshelf-view").classList.remove("hidden");
         applyVisualPrefs();
         refreshAllBookshelfData();
@@ -1612,7 +2318,133 @@
       showToast(next === "raw" ? "已切换为「原文」显示" : "已开启「离线繁体转简体」");
     };
     $("btn-global-simplified").addEventListener("click", toggleSimplifiedQuick);
+    $("btn-roam-simplified").addEventListener("click", toggleSimplifiedQuick);
     $("btn-callout-simplified").addEventListener("click", toggleSimplifiedQuick);
+
+    // Random Roam View listeners
+    $("btn-open-roam").addEventListener("click", openRoamView);
+    $("btn-roam-back").addEventListener("click", closeRoamToBookshelf);
+    $("btn-roam-empty-back").addEventListener("click", closeRoamToBookshelf);
+    $("btn-roam-prev").addEventListener("click", () => snapRoamDelta(-1));
+    $("btn-roam-next").addEventListener("click", () => snapRoamDelta(1));
+    $("btn-roam-shuffle").addEventListener("click", () => fetchAndAppendRoamBatch(true));
+    $("btn-roam-clear-filters").addEventListener("click", () => {
+      $("btn-reset-filters").click();
+      fetchAndAppendRoamBatch(true);
+    });
+
+    $("roam-feed").addEventListener(
+      "scroll",
+      () => {
+        if (!state.roam.active || state.roam.loading || !state.roam.items.length) return;
+        const feedEl = $("roam-feed");
+        const slideH = Math.max(1, feedEl.clientHeight);
+        const idx = Math.round(feedEl.scrollTop / slideH);
+        state.roam.currentIndex = idx;
+        if (idx >= state.roam.items.length - 2) {
+          fetchAndAppendRoamBatch(false);
+        }
+      },
+      { passive: true }
+    );
+
+    $("roam-feed").addEventListener("click", async (e) => {
+      const readBtn = e.target.closest("[data-roam-open-reader]");
+      if (readBtn) {
+        openBookInReader(Number(readBtn.dataset.roamOpenReader), "roam");
+        return;
+      }
+
+      const orgBtn = e.target.closest("[data-roam-toggle-org]");
+      if (orgBtn) {
+        toggleBookOrganized(Number(orgBtn.dataset.roamToggleOrg));
+        return;
+      }
+
+      const favBtn = e.target.closest("[data-roam-toggle-fav]");
+      if (favBtn) {
+        toggleBookFavorite(Number(favBtn.dataset.roamToggleFav));
+        return;
+      }
+
+      const editBtn = e.target.closest("[data-roam-edit-book]");
+      if (editBtn) {
+        openEditBookModal(Number(editBtn.dataset.roamEditBook));
+        return;
+      }
+
+      const exclBtn = e.target.closest("[data-roam-exclude-book]");
+      if (exclBtn) {
+        openQuickExcludeModal(Number(exclBtn.dataset.roamExcludeBook));
+        return;
+      }
+
+      const attachChip = e.target.closest("[data-roam-attach-tag]");
+      if (attachChip) {
+        const bid = Number(attachChip.dataset.roamBook);
+        const tid = Number(attachChip.dataset.roamAttachTag);
+        try {
+          const res = await apiRequest(`/api/books/${bid}/tags`, {
+            method: "POST",
+            body: { tag_id: tid },
+          });
+          syncUpdatedBookInState(res.book);
+          await loadTags();
+          refreshSingleRoamCardDom(bid);
+          showToast("标签已关联");
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      const detachChip = e.target.closest("[data-roam-detach-tag]");
+      if (detachChip) {
+        const bid = Number(detachChip.dataset.roamBook);
+        const tid = Number(detachChip.dataset.roamDetachTag);
+        try {
+          const res = await apiRequest(`/api/books/${bid}/tags/${tid}`, {
+            method: "DELETE",
+          });
+          syncUpdatedBookInState(res.book);
+          await loadTags();
+          refreshSingleRoamCardDom(bid);
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+
+    $("roam-feed").addEventListener("change", (e) => {
+      const statusSel = e.target.closest("[data-roam-status]");
+      if (statusSel) {
+        statusSel.setAttribute("data-status-tone", statusSel.value);
+        changeBookStatus(Number(statusSel.dataset.roamStatus), statusSel.value);
+      }
+    });
+
+    $("roam-feed").addEventListener("submit", async (e) => {
+      const form = e.target.closest("[data-roam-tag-form]");
+      if (!form) return;
+      e.preventDefault();
+      const bid = Number(form.dataset.roamTagForm);
+      const input = form.querySelector("input");
+      const name = input ? input.value.trim() : "";
+      if (!name || !bid) return;
+      try {
+        const res = await apiRequest(`/api/books/${bid}/tags`, {
+          method: "POST",
+          body: { name },
+        });
+        if (input) input.value = "";
+        await loadTags();
+        syncUpdatedBookInState(res.book);
+        refreshSingleRoamCardDom(bid);
+        showToast("标签已关联");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
 
     $("btn-view-mode").addEventListener("click", () => {
       state.prefs.bookshelfView = state.prefs.bookshelfView === "grid" ? "list" : "grid";
@@ -2083,8 +2915,66 @@
 
     // Tag Manager Modal
     $("btn-open-tag-manager").addEventListener("click", () => {
+      state.mergeSourceTagIds.clear();
       renderTagManagerModal();
       openModal("modal-tag-manager");
+    });
+
+    $("select-merge-target").addEventListener("change", () => {
+      updateTagMergeControls();
+    });
+
+    $("btn-merge-tags").addEventListener("click", async () => {
+      const sourceIds = Array.from(state.mergeSourceTagIds);
+      const targetId = Number($("select-merge-target").value) || 0;
+      if (!sourceIds.length || targetId <= 0) return;
+
+      const targetTag = state.tags.find((t) => t.id === targetId);
+      const targetName = targetTag ? targetTag.name : `#${targetId}`;
+      if (
+        !window.confirm(
+          `确定将已选的 ${sourceIds.length} 个源标签合并到「${targetName}」吗？（所有关联书目将无损迁移并自动去重，源标签随后删除）`
+        )
+      ) {
+        return;
+      }
+
+      try {
+        const res = await apiRequest("/api/tags/merge", {
+          method: "POST",
+          body: {
+            source_tag_ids: sourceIds,
+            target_tag_id: targetId,
+          },
+        });
+        sourceIds.forEach((sid) => {
+          if (state.filters.includeTags.has(sid)) {
+            state.filters.includeTags.delete(sid);
+            state.filters.includeTags.add(targetId);
+          }
+          if (state.filters.excludeTags.has(sid)) {
+            state.filters.excludeTags.delete(sid);
+            if (!state.filters.includeTags.has(targetId)) {
+              state.filters.excludeTags.add(targetId);
+            }
+          }
+        });
+        state.mergeSourceTagIds.clear();
+        await refreshAllBookshelfData();
+        renderTagManagerModal();
+        showToast(`已合并 ${res.merged_source_ids.length} 个标签至「${res.target_tag.name}」（覆盖 ${res.affected_books} 册）`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("tag-manager-list").addEventListener("change", (e) => {
+      const cb = e.target.closest("[data-merge-src-tag]");
+      if (!cb) return;
+      const tid = Number(cb.dataset.mergeSrcTag);
+      if (cb.checked) state.mergeSourceTagIds.add(tid);
+      else state.mergeSourceTagIds.delete(tid);
+      updateTagMergeControls();
     });
 
     document.querySelectorAll(".chip-prefix").forEach((chip) => {
@@ -2144,6 +3034,7 @@
           await apiRequest(`/api/tags/${tid}`, { method: "DELETE" });
           state.filters.includeTags.delete(tid);
           state.filters.excludeTags.delete(tid);
+          state.mergeSourceTagIds.delete(tid);
           await refreshAllBookshelfData();
           renderTagManagerModal();
           showToast("标签已删除");
@@ -2196,6 +3087,10 @@
           },
         });
         closeModal("modal-edit-book");
+        const refreshed = await apiRequest(
+          `/api/books/${bookId}?simplified=${isSimplifiedActive()}&mode=${activeOpenccMode()}`
+        );
+        syncUpdatedBookInState(refreshed.book);
         await refreshAllBookshelfData();
         showToast("书目信息已保存");
       } catch (err) {
@@ -2204,10 +3099,12 @@
     });
 
     // =========================================================
-    // Reader Interactions: In-App Back, Reliable Center-Tap, Bottom Drawer & Bookmark Toggle
+    // Reader Interactions: In-App Back, Continuous Scroll, Center-Tap, Bottom Drawer & Bookmark Toggle
     // =========================================================
     $("btn-reader-back").addEventListener("click", closeReaderToBookshelf);
+    $("btn-reader-back-roam").addEventListener("click", closeReaderToRoam);
     $("btn-footer-back-shelf").addEventListener("click", closeReaderToBookshelf);
+    $("btn-scroll-load-prev").addEventListener("click", prependPrevChapterInStream);
     $("callout-dismiss-zone").addEventListener("click", closeReaderCalloutMenu);
 
     let lastScrollTime = 0;
@@ -2244,6 +3141,7 @@
       () => {
         lastScrollTime = Date.now();
         if (!state.reader.active || state.prefs.pageMode !== "scroll") return;
+        syncActiveChapterFromScroll();
         updateReaderStatusStrip();
         syncBookmarkToggleVisualState();
         scheduleReadingProgressSave();
@@ -2315,8 +3213,22 @@
     });
 
     window.addEventListener("keydown", (e) => {
-      if (!state.reader.active) return;
       if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+
+      if (state.roam.active && !state.reader.active) {
+        if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === "j") {
+          e.preventDefault();
+          snapRoamDelta(1);
+        } else if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "k") {
+          e.preventDefault();
+          snapRoamDelta(-1);
+        } else if (e.key === "Escape") {
+          closeRoamToBookshelf();
+        }
+        return;
+      }
+
+      if (!state.reader.active) return;
 
       if (e.key === "Escape") {
         if (state.reader.menuOpen) {

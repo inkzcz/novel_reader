@@ -1,4 +1,4 @@
-"""SQLite (WAL mode) persistent database, indices, and non-destructive schema migrations."""
+"""SQLite (WAL mode) persistent database, indices, triggers, and non-destructive schema migrations."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any, Iterator
 from app.converter import normalize_search_text
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 VALID_READING_STATUSES = {"unread", "reading", "finished", "dropped"}
 _SPACE_RE = re.compile(r"\s+")
 
@@ -22,8 +22,10 @@ def utc_now_iso() -> str:
 
 
 def parse_tag_category(tag_name: str) -> tuple[str, str]:
-    """Normalize tag whitespace/colon and extract optional category prefix (e.g. '题材: SciFi' -> ('题材:SciFi', '题材'))."""
+    """Normalize tag whitespace/colon/leading-# and extract optional category prefix."""
     cleaned = _SPACE_RE.sub(" ", tag_name.strip())
+    if cleaned.startswith("#"):
+        cleaned = cleaned.lstrip("#").strip()
     if "：" in cleaned and ":" not in cleaned:
         prefix, rest = cleaned.split("：", 1)
         if prefix.strip() and rest.strip():
@@ -72,7 +74,7 @@ class Database:
             conn.close()
 
     def init_schema(self) -> None:
-        """Create or upgrade schema non-destructively, migrate columns, and consolidate case-duplicate tags."""
+        """Create or upgrade schema non-destructively, migrate columns, sync tag_count triggers, and dedup tags."""
         with self.session() as conn:
             conn.executescript(
                 """
@@ -97,6 +99,8 @@ class Database:
                     reading_status TEXT NOT NULL DEFAULT 'unread',
                     rating INTEGER NOT NULL DEFAULT 0,
                     is_favorite INTEGER NOT NULL DEFAULT 0,
+                    tag_count INTEGER NOT NULL DEFAULT 0,
+                    auto_tag_scanned INTEGER NOT NULL DEFAULT 0,
                     is_missing INTEGER NOT NULL DEFAULT 0,
                     is_excluded INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
@@ -176,26 +180,59 @@ class Database:
                 """
             )
 
-            # Non-destructive column migration for pre-v0.4.0 databases
+            # Non-destructive column migrations for older databases
             book_cols = {row["name"] for row in conn.execute("PRAGMA table_info(books)").fetchall()}
             if "is_excluded" not in book_cols:
                 conn.execute("ALTER TABLE books ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0;")
+            added_tag_count_col = False
+            if "tag_count" not in book_cols:
+                conn.execute("ALTER TABLE books ADD COLUMN tag_count INTEGER NOT NULL DEFAULT 0;")
+                added_tag_count_col = True
+            if "auto_tag_scanned" not in book_cols:
+                conn.execute("ALTER TABLE books ADD COLUMN auto_tag_scanned INTEGER NOT NULL DEFAULT 0;")
 
+            self._consolidate_case_duplicate_tags(conn)
+
+            # Triggers keep books.tag_count exact in O(1) so 15,000+ book untagged facet aggregation needs 0 subqueries
             conn.executescript(
                 """
+                CREATE TRIGGER IF NOT EXISTS trg_book_tags_ai
+                AFTER INSERT ON book_tags
+                BEGIN
+                    UPDATE books SET tag_count = tag_count + 1 WHERE id = NEW.book_id;
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS trg_book_tags_ad
+                AFTER DELETE ON book_tags
+                BEGIN
+                    UPDATE books SET tag_count = MAX(0, tag_count - 1) WHERE id = OLD.book_id;
+                END;
+
                 CREATE INDEX IF NOT EXISTS idx_books_content_hash ON books(content_hash);
                 CREATE INDEX IF NOT EXISTS idx_books_organized ON books(organized);
                 CREATE INDEX IF NOT EXISTS idx_books_reading_status ON books(reading_status);
                 CREATE INDEX IF NOT EXISTS idx_books_ext ON books(ext);
+                CREATE INDEX IF NOT EXISTS idx_books_file_size ON books(file_size);
+                CREATE INDEX IF NOT EXISTS idx_books_tag_count ON books(tag_count);
                 CREATE INDEX IF NOT EXISTS idx_books_is_missing ON books(is_missing);
                 CREATE INDEX IF NOT EXISTS idx_books_is_excluded ON books(is_excluded);
                 CREATE INDEX IF NOT EXISTS idx_books_last_read_at ON books(last_read_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_books_active_filter
-                    ON books(is_missing, is_excluded, organized, reading_status, ext);
+                    ON books(is_missing, is_excluded, organized, reading_status, ext, is_favorite, tag_count);
                 """
             )
 
-            self._consolidate_case_duplicate_tags(conn)
+            current_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0] or 0)
+            if added_tag_count_col or current_ver < SCHEMA_VERSION:
+                conn.execute(
+                    """
+                    UPDATE books
+                    SET tag_count = (
+                        SELECT COUNT(*) FROM book_tags bt WHERE bt.book_id = books.id
+                    );
+                    """
+                )
+
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_norm ON tags(name_norm);")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 

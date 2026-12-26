@@ -26,39 +26,48 @@ class BookRepository:
     def count_books(self) -> int:
         with self.db.session() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM books WHERE is_missing = 0 AND is_excluded = 0"
+                "SELECT COUNT(*) AS cnt FROM books WHERE is_missing = 0 AND is_excluded = 0 AND file_size > 0"
             ).fetchone()
             return int(row["cnt"]) if row else 0
+
+    @staticmethod
+    def _empty_facets() -> dict[str, int]:
+        return {
+            "total": 0,
+            "organized": 0,
+            "unorganized": 0,
+            "unread": 0,
+            "reading": 0,
+            "finished": 0,
+            "dropped": 0,
+            "txt_count": 0,
+            "docx_count": 0,
+            "doc_count": 0,
+            "favorites": 0,
+            "untagged": 0,
+        }
 
     def get_library_stats(self) -> dict[str, Any]:
         with self.db.session() as conn:
             row = conn.execute(
                 """
                 SELECT
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 THEN 1 ELSE 0 END) AS total,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND organized = 1 THEN 1 ELSE 0 END) AS organized,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND organized = 0 THEN 1 ELSE 0 END) AS unorganized,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'unread' THEN 1 ELSE 0 END) AS unread,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'reading' THEN 1 ELSE 0 END) AS reading,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'finished' THEN 1 ELSE 0 END) AS finished,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND reading_status = 'dropped' THEN 1 ELSE 0 END) AS dropped,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND is_favorite = 1 THEN 1 ELSE 0 END) AS favorites,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND ext = '.txt' THEN 1 ELSE 0 END) AS txt_count,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND ext = '.docx' THEN 1 ELSE 0 END) AS docx_count,
-                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND ext = '.doc' THEN 1 ELSE 0 END) AS doc_count,
-                    SUM(CASE WHEN is_missing = 1 AND is_excluded = 0 THEN 1 ELSE 0 END) AS missing,
-                    SUM(CASE WHEN is_excluded = 1 THEN 1 ELSE 0 END) AS excluded
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 THEN 1 ELSE 0 END) AS total,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND organized = 1 THEN 1 ELSE 0 END) AS organized,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND organized = 0 THEN 1 ELSE 0 END) AS unorganized,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND reading_status = 'unread' THEN 1 ELSE 0 END) AS unread,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND reading_status = 'reading' THEN 1 ELSE 0 END) AS reading,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND reading_status = 'finished' THEN 1 ELSE 0 END) AS finished,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND reading_status = 'dropped' THEN 1 ELSE 0 END) AS dropped,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND is_favorite = 1 THEN 1 ELSE 0 END) AS favorites,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND ext = '.txt' THEN 1 ELSE 0 END) AS txt_count,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND ext = '.docx' THEN 1 ELSE 0 END) AS docx_count,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND ext = '.doc' THEN 1 ELSE 0 END) AS doc_count,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND tag_count = 0 THEN 1 ELSE 0 END) AS untagged,
+                    SUM(CASE WHEN is_missing = 1 AND is_excluded = 0 AND file_size > 0 THEN 1 ELSE 0 END) AS missing,
+                    SUM(CASE WHEN is_excluded = 1 THEN 1 ELSE 0 END) AS excluded,
+                    SUM(CASE WHEN file_size <= 0 THEN 1 ELSE 0 END) AS empty_count
                 FROM books
-                """
-            ).fetchone()
-
-            untagged_row = conn.execute(
-                """
-                SELECT COUNT(*) AS cnt
-                FROM books b
-                WHERE b.is_missing = 0
-                  AND b.is_excluded = 0
-                  AND NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)
                 """
             ).fetchone()
 
@@ -81,7 +90,8 @@ class BookRepository:
             "doc_count": int(row["doc_count"] or 0),
             "missing": int(row["missing"] or 0),
             "excluded": int(row["excluded"] or 0),
-            "untagged": int(untagged_row["cnt"] or 0),
+            "empty_count": int(row["empty_count"] or 0),
+            "untagged": int(row["untagged"] or 0),
             "tag_count": int(tag_row["cnt"] or 0),
             "exclude_rule_count": int(excl_rule_row["cnt"] or 0),
         }
@@ -91,6 +101,17 @@ class BookRepository:
             rows = conn.execute("SELECT id FROM books WHERE is_missing = 1").fetchall()
             ids = [int(r["id"]) for r in rows]
             cur = conn.execute("DELETE FROM books WHERE is_missing = 1")
+            removed = cur.rowcount
+
+        self._remove_cached_files(cache_dir, ids)
+        return removed
+
+    def purge_empty_books(self, cache_dir: Path | None = None) -> int:
+        """Remove 0B / empty-content index records from SQLite without touching disk source files."""
+        with self.db.session() as conn:
+            rows = conn.execute("SELECT id FROM books WHERE file_size <= 0").fetchall()
+            ids = [int(r["id"]) for r in rows]
+            cur = conn.execute("DELETE FROM books WHERE file_size <= 0")
             removed = cur.rowcount
 
         self._remove_cached_files(cache_dir, ids)
@@ -387,7 +408,7 @@ class BookRepository:
                     t.use_count,
                     t.last_used_at,
                     t.created_at,
-                    COUNT(CASE WHEN b.is_missing = 0 AND b.is_excluded = 0 THEN bt.book_id END) AS book_count
+                    COUNT(CASE WHEN b.is_missing = 0 AND b.is_excluded = 0 AND b.file_size > 0 THEN bt.book_id END) AS book_count
                 FROM tags t
                 LEFT JOIN book_tags bt ON bt.tag_id = t.id
                 LEFT JOIN books b ON b.id = bt.book_id
@@ -466,6 +487,10 @@ class BookRepository:
 
             if conflict is not None:
                 target_id = int(conflict["id"])
+                affected_books = [
+                    int(r["book_id"])
+                    for r in conn.execute("SELECT book_id FROM book_tags WHERE tag_id = ?", (tag_id,)).fetchall()
+                ]
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at)
@@ -480,6 +505,7 @@ class BookRepository:
                     (merged_use, merged_last, target_id),
                 )
                 conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
+                self._resync_book_tag_counts_in_conn(conn, affected_books)
                 merged_row = conn.execute("SELECT * FROM tags WHERE id = ?", (target_id,)).fetchone()
                 return dict(merged_row)
 
@@ -494,10 +520,115 @@ class BookRepository:
             updated = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
             return dict(updated)
 
+    @staticmethod
+    def _resync_book_tag_counts_in_conn(conn: sqlite3.Connection, book_ids: list[int]) -> None:
+        if not book_ids:
+            return
+        clean_ids = sorted({int(bid) for bid in book_ids if int(bid) > 0})
+        if not clean_ids:
+            return
+        for start in range(0, len(clean_ids), 400):
+            chunk = clean_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"""
+                UPDATE books
+                SET tag_count = (SELECT COUNT(*) FROM book_tags bt WHERE bt.book_id = books.id)
+                WHERE id IN ({ph})
+                """,
+                chunk,
+            )
+
+    def merge_tags(self, source_tag_ids: list[int], target_tag_id: int) -> dict[str, Any]:
+        """Atomically merge 1+ source tags into target_tag_id, migrating book links without duplicates."""
+        target_id = int(target_tag_id)
+        if target_id <= 0:
+            raise ValueError("目标标签无效。")
+
+        clean_sources = sorted({int(sid) for sid in source_tag_ids if int(sid) > 0 and int(sid) != target_id})
+        if not clean_sources:
+            raise ValueError("请选择至少一个需要合并的源标签，且不能与目标标签相同。")
+
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            target_row = conn.execute("SELECT * FROM tags WHERE id = ?", (target_id,)).fetchone()
+            if target_row is None:
+                raise ValueError("目标标签不存在。")
+
+            src_ph = ",".join("?" for _ in clean_sources)
+            source_rows = conn.execute(
+                f"SELECT * FROM tags WHERE id IN ({src_ph})",
+                clean_sources,
+            ).fetchall()
+            if not source_rows:
+                raise ValueError("未找到有效的源标签。")
+
+            found_source_ids = sorted(int(r["id"]) for r in source_rows)
+            found_ph = ",".join("?" for _ in found_source_ids)
+
+            affected_books = [
+                int(r["book_id"])
+                for r in conn.execute(
+                    f"SELECT DISTINCT book_id FROM book_tags WHERE tag_id IN ({found_ph})",
+                    found_source_ids,
+                ).fetchall()
+            ]
+
+            ins_cur = conn.execute(
+                f"""
+                INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at)
+                SELECT book_id, ?, MIN(created_at)
+                FROM book_tags
+                WHERE tag_id IN ({found_ph})
+                GROUP BY book_id
+                """,
+                [target_id, *found_source_ids],
+            )
+            migrated_links = int(ins_cur.rowcount or 0)
+
+            conn.execute(f"DELETE FROM tags WHERE id IN ({found_ph})", found_source_ids)
+            self._resync_book_tag_counts_in_conn(conn, affected_books)
+
+            added_use = sum(int(r["use_count"] or 0) for r in source_rows)
+            active_target_books = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM book_tags bt
+                    JOIN books b ON b.id = bt.book_id
+                    WHERE bt.tag_id = ? AND b.is_missing = 0 AND b.is_excluded = 0 AND b.file_size > 0
+                    """,
+                    (target_id,),
+                ).fetchone()["cnt"]
+                or 0
+            )
+            next_use = max(int(target_row["use_count"] or 0) + added_use, active_target_books)
+            conn.execute(
+                "UPDATE tags SET use_count = ?, last_used_at = ? WHERE id = ?",
+                (next_use, now, target_id),
+            )
+
+            updated_target = dict(conn.execute("SELECT * FROM tags WHERE id = ?", (target_id,)).fetchone())
+            updated_target["book_count"] = active_target_books
+
+        return {
+            "target_tag": updated_target,
+            "merged_source_ids": found_source_ids,
+            "affected_books": len(affected_books),
+            "migrated_links": migrated_links,
+        }
+
     def delete_tag(self, tag_id: int) -> bool:
         with self.db.session() as conn:
+            affected_books = [
+                int(r["book_id"])
+                for r in conn.execute("SELECT book_id FROM book_tags WHERE tag_id = ?", (tag_id,)).fetchall()
+            ]
             cur = conn.execute("DELETE FROM tags WHERE id = ?", (tag_id,))
-            return cur.rowcount > 0
+            if cur.rowcount > 0:
+                self._resync_book_tag_counts_in_conn(conn, affected_books)
+                return True
+            return False
 
     def _resolve_tag_names_to_ids(self, conn: sqlite3.Connection, names: list[str] | None) -> list[int]:
         if not names:
@@ -513,6 +644,140 @@ class BookRepository:
             else:
                 resolved.append(-1)
         return resolved
+
+    def _build_book_filter_sql(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        q: str = "",
+        organized: str = "all",
+        reading_status: str = "all",
+        ext: str = "all",
+        favorite: bool = False,
+        untagged: bool = False,
+        min_rating: int = 0,
+        include_tag_ids: list[int] | None = None,
+        exclude_tag_ids: list[int] | None = None,
+        include_tag_names: list[str] | None = None,
+        exclude_tag_names: list[str] | None = None,
+        include_missing: bool = False,
+        include_excluded: bool = False,
+        include_empty: bool = False,
+    ) -> tuple[str, list[Any], bool]:
+        conditions: list[str] = []
+        params: list[Any] = []
+
+        if not include_empty:
+            conditions.append("b.file_size > 0")
+
+        if not include_missing:
+            conditions.append("b.is_missing = 0")
+
+        if not include_excluded:
+            conditions.append("b.is_excluded = 0")
+
+        if organized == "true":
+            conditions.append("b.organized = 1")
+        elif organized == "false":
+            conditions.append("b.organized = 0")
+
+        if reading_status in VALID_READING_STATUSES:
+            conditions.append("b.reading_status = ?")
+            params.append(reading_status)
+
+        norm_ext = ext.strip().lower()
+        if norm_ext and norm_ext != "all":
+            if not norm_ext.startswith("."):
+                norm_ext = f".{norm_ext}"
+            if norm_ext in SUPPORTED_EXTENSIONS:
+                conditions.append("b.ext = ?")
+                params.append(norm_ext)
+
+        if favorite:
+            conditions.append("b.is_favorite = 1")
+
+        if untagged:
+            conditions.append("b.tag_count = 0")
+
+        if min_rating > 0:
+            conditions.append("b.rating >= ?")
+            params.append(min_rating)
+
+        q_stripped = q.strip()
+        if q_stripped:
+            q_norm = normalize_search_text(q_stripped)
+            like_norm = f"%{q_norm}%"
+            like_raw = f"%{q_stripped}%"
+            conditions.append(
+                """
+                (
+                    b.title_norm LIKE ?
+                    OR b.author_norm LIKE ?
+                    OR b.filename_norm LIKE ?
+                    OR b.folder_norm LIKE ?
+                    OR LOWER(b.title) LIKE LOWER(?)
+                    OR LOWER(b.author) LIKE LOWER(?)
+                    OR b.id IN (
+                        SELECT bt_q.book_id
+                        FROM book_tags bt_q
+                        JOIN tags t_q ON t_q.id = bt_q.tag_id
+                        WHERE t_q.name_norm LIKE ? OR LOWER(t_q.name) LIKE LOWER(?)
+                    )
+                )
+                """
+            )
+            params.extend([like_norm, like_norm, like_norm, like_norm, like_raw, like_raw, like_norm, like_raw])
+
+        inc_ids = {int(tid) for tid in (include_tag_ids or []) if int(tid) > 0}
+        for resolved_id in self._resolve_tag_names_to_ids(conn, include_tag_names):
+            inc_ids.add(resolved_id)
+
+        if -1 in inc_ids:
+            return "", [], True
+
+        clean_inc = sorted(inc_ids)
+        if len(clean_inc) == 1:
+            conditions.append("b.id IN (SELECT bt_in.book_id FROM book_tags bt_in WHERE bt_in.tag_id = ?)")
+            params.append(clean_inc[0])
+        elif len(clean_inc) > 1:
+            placeholders = ",".join("?" for _ in clean_inc)
+            conditions.append(
+                f"""
+                b.id IN (
+                    SELECT bt_in.book_id
+                    FROM book_tags bt_in
+                    WHERE bt_in.tag_id IN ({placeholders})
+                    GROUP BY bt_in.book_id
+                    HAVING COUNT(DISTINCT bt_in.tag_id) = ?
+                )
+                """
+            )
+            params.extend(clean_inc)
+            params.append(len(clean_inc))
+
+        exc_ids = {int(tid) for tid in (exclude_tag_ids or []) if int(tid) > 0}
+        for resolved_id in self._resolve_tag_names_to_ids(conn, exclude_tag_names):
+            if resolved_id > 0:
+                exc_ids.add(resolved_id)
+
+        clean_exc = sorted(exc_ids)
+        if clean_exc:
+            if set(clean_inc) & set(clean_exc):
+                return "", [], True
+            placeholders = ",".join("?" for _ in clean_exc)
+            conditions.append(
+                f"""
+                b.id NOT IN (
+                    SELECT bt_ex.book_id
+                    FROM book_tags bt_ex
+                    WHERE bt_ex.tag_id IN ({placeholders})
+                )
+                """
+            )
+            params.extend(clean_exc)
+
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        return where_sql, params, False
 
     def query_books(
         self,
@@ -536,113 +801,88 @@ class BookRepository:
         simplified: bool = False,
         opencc_mode: str = "tw2sp",
     ) -> dict[str, Any]:
+        safe_page = max(1, page)
+        safe_size = max(1, min(200, page_size))
+
         with self.db.session() as conn:
-            conditions: list[str] = []
-            params: list[Any] = []
+            where_sql, params, impossible = self._build_book_filter_sql(
+                conn,
+                q=q,
+                organized=organized,
+                reading_status=reading_status,
+                ext=ext,
+                favorite=favorite,
+                untagged=untagged,
+                min_rating=min_rating,
+                include_tag_ids=include_tag_ids,
+                exclude_tag_ids=exclude_tag_ids,
+                include_tag_names=include_tag_names,
+                exclude_tag_names=exclude_tag_names,
+                include_missing=include_missing,
+                include_excluded=include_excluded,
+                include_empty=False,
+            )
 
-            if not include_missing:
-                conditions.append("b.is_missing = 0")
+            if impossible:
+                return {
+                    "total": 0,
+                    "page": safe_page,
+                    "page_size": safe_size,
+                    "items": [],
+                    "facets": self._empty_facets(),
+                    "tag_counts": {},
+                }
 
-            if not include_excluded:
-                conditions.append("b.is_excluded = 0")
+            facet_row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN b.organized = 1 THEN 1 ELSE 0 END), 0) AS organized,
+                    COALESCE(SUM(CASE WHEN b.organized = 0 THEN 1 ELSE 0 END), 0) AS unorganized,
+                    COALESCE(SUM(CASE WHEN b.reading_status = 'unread' THEN 1 ELSE 0 END), 0) AS unread,
+                    COALESCE(SUM(CASE WHEN b.reading_status = 'reading' THEN 1 ELSE 0 END), 0) AS reading,
+                    COALESCE(SUM(CASE WHEN b.reading_status = 'finished' THEN 1 ELSE 0 END), 0) AS finished,
+                    COALESCE(SUM(CASE WHEN b.reading_status = 'dropped' THEN 1 ELSE 0 END), 0) AS dropped,
+                    COALESCE(SUM(CASE WHEN b.ext = '.txt' THEN 1 ELSE 0 END), 0) AS txt_count,
+                    COALESCE(SUM(CASE WHEN b.ext = '.docx' THEN 1 ELSE 0 END), 0) AS docx_count,
+                    COALESCE(SUM(CASE WHEN b.ext = '.doc' THEN 1 ELSE 0 END), 0) AS doc_count,
+                    COALESCE(SUM(CASE WHEN b.is_favorite = 1 THEN 1 ELSE 0 END), 0) AS favorites,
+                    COALESCE(SUM(CASE WHEN b.tag_count = 0 THEN 1 ELSE 0 END), 0) AS untagged
+                FROM books b
+                {where_sql}
+                """,
+                params,
+            ).fetchone()
 
-            if organized == "true":
-                conditions.append("b.organized = 1")
-            elif organized == "false":
-                conditions.append("b.organized = 0")
+            total = int(facet_row["total"] or 0)
+            facets = {
+                "total": total,
+                "organized": int(facet_row["organized"] or 0),
+                "unorganized": int(facet_row["unorganized"] or 0),
+                "unread": int(facet_row["unread"] or 0),
+                "reading": int(facet_row["reading"] or 0),
+                "finished": int(facet_row["finished"] or 0),
+                "dropped": int(facet_row["dropped"] or 0),
+                "txt_count": int(facet_row["txt_count"] or 0),
+                "docx_count": int(facet_row["docx_count"] or 0),
+                "doc_count": int(facet_row["doc_count"] or 0),
+                "favorites": int(facet_row["favorites"] or 0),
+                "untagged": int(facet_row["untagged"] or 0),
+            }
 
-            if reading_status in VALID_READING_STATUSES:
-                conditions.append("b.reading_status = ?")
-                params.append(reading_status)
-
-            norm_ext = ext.strip().lower()
-            if norm_ext and norm_ext != "all":
-                if not norm_ext.startswith("."):
-                    norm_ext = f".{norm_ext}"
-                if norm_ext in SUPPORTED_EXTENSIONS:
-                    conditions.append("b.ext = ?")
-                    params.append(norm_ext)
-
-            if favorite:
-                conditions.append("b.is_favorite = 1")
-
-            if untagged:
-                conditions.append("NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id = b.id)")
-
-            if min_rating > 0:
-                conditions.append("b.rating >= ?")
-                params.append(min_rating)
-
-            q_stripped = q.strip()
-            if q_stripped:
-                q_norm = normalize_search_text(q_stripped)
-                like_norm = f"%{q_norm}%"
-                like_raw = f"%{q_stripped}%"
-                conditions.append(
-                    """
-                    (
-                        b.title_norm LIKE ?
-                        OR b.author_norm LIKE ?
-                        OR b.filename_norm LIKE ?
-                        OR b.folder_norm LIKE ?
-                        OR LOWER(b.title) LIKE LOWER(?)
-                        OR LOWER(b.author) LIKE LOWER(?)
-                        OR EXISTS (
-                            SELECT 1
-                            FROM book_tags bt_q
-                            JOIN tags t_q ON t_q.id = bt_q.tag_id
-                            WHERE bt_q.book_id = b.id
-                              AND (t_q.name_norm LIKE ? OR LOWER(t_q.name) LIKE LOWER(?))
-                        )
-                    )
-                    """
-                )
-                params.extend([like_norm, like_norm, like_norm, like_norm, like_raw, like_raw, like_norm, like_raw])
-
-            inc_ids = {int(tid) for tid in (include_tag_ids or []) if int(tid) > 0}
-            for resolved_id in self._resolve_tag_names_to_ids(conn, include_tag_names):
-                inc_ids.add(resolved_id)
-
-            if -1 in inc_ids:
-                return {"total": 0, "page": max(1, page), "page_size": page_size, "items": []}
-
-            clean_inc = sorted(inc_ids)
-            if clean_inc:
-                placeholders = ",".join("?" for _ in clean_inc)
-                conditions.append(
+            tag_counts: dict[int, int] = {}
+            if total > 0:
+                tag_count_rows = conn.execute(
                     f"""
-                    (
-                        SELECT COUNT(DISTINCT bt_in.tag_id)
-                        FROM book_tags bt_in
-                        WHERE bt_in.book_id = b.id
-                          AND bt_in.tag_id IN ({placeholders})
-                    ) = ?
-                    """
-                )
-                params.extend(clean_inc)
-                params.append(len(clean_inc))
-
-            exc_ids = {int(tid) for tid in (exclude_tag_ids or []) if int(tid) > 0}
-            for resolved_id in self._resolve_tag_names_to_ids(conn, exclude_tag_names):
-                if resolved_id > 0:
-                    exc_ids.add(resolved_id)
-
-            clean_exc = sorted(exc_ids)
-            if clean_exc:
-                placeholders = ",".join("?" for _ in clean_exc)
-                conditions.append(
-                    f"""
-                    NOT EXISTS (
-                        SELECT 1
-                        FROM book_tags bt_ex
-                        WHERE bt_ex.book_id = b.id
-                          AND bt_ex.tag_id IN ({placeholders})
-                    )
-                    """
-                )
-                params.extend(clean_exc)
-
-            where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+                    SELECT bt.tag_id, COUNT(*) AS cnt
+                    FROM book_tags bt
+                    JOIN books b ON b.id = bt.book_id
+                    {where_sql}
+                    GROUP BY bt.tag_id
+                    """,
+                    params,
+                ).fetchall()
+                tag_counts = {int(r["tag_id"]): int(r["cnt"]) for r in tag_count_rows}
 
             sort_map = {
                 "recent_read": "CASE WHEN b.last_read_at IS NULL THEN 1 ELSE 0 END ASC, b.last_read_at DESC, b.updated_at DESC, b.id DESC",
@@ -653,35 +893,30 @@ class BookRepository:
                 "size_desc": "b.file_size DESC, b.id DESC",
             }
             order_sql = sort_map.get(sort, sort_map["recent_read"])
-
-            safe_page = max(1, page)
-            safe_size = max(1, min(200, page_size))
             offset = (safe_page - 1) * safe_size
 
-            total_row = conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM books b {where_sql}",
-                params,
-            ).fetchone()
-            total = int(total_row["cnt"] or 0)
-
-            rows = conn.execute(
-                f"""
-                SELECT
-                    b.*,
-                    rp.chapter_index AS progress_chapter_index,
-                    rp.chapter_title AS progress_chapter_title,
-                    rp.position_ratio AS progress_position_ratio,
-                    rp.overall_percent AS progress_overall_percent,
-                    rp.updated_at AS progress_updated_at,
-                    (SELECT COUNT(*) FROM bookmarks bm WHERE bm.book_id = b.id) AS bookmark_count
-                FROM books b
-                LEFT JOIN reading_progress rp ON rp.book_id = b.id
-                {where_sql}
-                ORDER BY {order_sql}
-                LIMIT ? OFFSET ?
-                """,
-                [*params, safe_size, offset],
-            ).fetchall()
+            rows = (
+                conn.execute(
+                    f"""
+                    SELECT
+                        b.*,
+                        rp.chapter_index AS progress_chapter_index,
+                        rp.chapter_title AS progress_chapter_title,
+                        rp.position_ratio AS progress_position_ratio,
+                        rp.overall_percent AS progress_overall_percent,
+                        rp.updated_at AS progress_updated_at,
+                        (SELECT COUNT(*) FROM bookmarks bm WHERE bm.book_id = b.id) AS bookmark_count
+                    FROM books b
+                    LEFT JOIN reading_progress rp ON rp.book_id = b.id
+                    {where_sql}
+                    ORDER BY {order_sql}
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, safe_size, offset],
+                ).fetchall()
+                if total > 0
+                else []
+            )
 
             book_ids = [int(r["id"]) for r in rows]
             tags_by_book = self._fetch_tags_for_books(conn, book_ids, simplified=simplified, opencc_mode=opencc_mode)
@@ -695,6 +930,105 @@ class BookRepository:
             "total": total,
             "page": safe_page,
             "page_size": safe_size,
+            "items": items,
+            "facets": facets,
+            "tag_counts": tag_counts,
+        }
+
+    def roam_books(
+        self,
+        *,
+        q: str = "",
+        organized: str = "all",
+        reading_status: str = "all",
+        ext: str = "all",
+        favorite: bool = False,
+        untagged: bool = False,
+        min_rating: int = 0,
+        include_tag_ids: list[int] | None = None,
+        exclude_tag_ids: list[int] | None = None,
+        include_tag_names: list[str] | None = None,
+        exclude_tag_names: list[str] | None = None,
+        exclude_book_ids: list[int] | None = None,
+        limit: int = 6,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> dict[str, Any]:
+        """Sample random non-empty active books matching the current filter pool for swipe-to-roam discovery."""
+        safe_limit = max(1, min(20, int(limit)))
+        clean_exclude_books = sorted({int(bid) for bid in (exclude_book_ids or []) if int(bid) > 0})[:300]
+
+        with self.db.session() as conn:
+            where_sql, params, impossible = self._build_book_filter_sql(
+                conn,
+                q=q,
+                organized=organized,
+                reading_status=reading_status,
+                ext=ext,
+                favorite=favorite,
+                untagged=untagged,
+                min_rating=min_rating,
+                include_tag_ids=include_tag_ids,
+                exclude_tag_ids=exclude_tag_ids,
+                include_tag_names=include_tag_names,
+                exclude_tag_names=exclude_tag_names,
+                include_missing=False,
+                include_excluded=False,
+                include_empty=False,
+            )
+
+            if impossible:
+                return {"pool_total": 0, "items": []}
+
+            pool_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM books b {where_sql}",
+                params,
+            ).fetchone()
+            pool_total = int(pool_row["cnt"] or 0)
+            if pool_total == 0:
+                return {"pool_total": 0, "items": []}
+
+            select_prefix = """
+                SELECT
+                    b.*,
+                    rp.chapter_index AS progress_chapter_index,
+                    rp.chapter_title AS progress_chapter_title,
+                    rp.position_ratio AS progress_position_ratio,
+                    rp.overall_percent AS progress_overall_percent,
+                    rp.updated_at AS progress_updated_at,
+                    (SELECT COUNT(*) FROM bookmarks bm WHERE bm.book_id = b.id) AS bookmark_count
+                FROM books b
+                LEFT JOIN reading_progress rp ON rp.book_id = b.id
+            """
+
+            rows: list[sqlite3.Row] = []
+            if clean_exclude_books:
+                ex_ph = ",".join("?" for _ in clean_exclude_books)
+                ex_where = (
+                    f"{where_sql} AND b.id NOT IN ({ex_ph})"
+                    if where_sql
+                    else f"WHERE b.id NOT IN ({ex_ph})"
+                )
+                rows = conn.execute(
+                    f"{select_prefix} {ex_where} ORDER BY RANDOM() LIMIT ?",
+                    [*params, *clean_exclude_books, safe_limit],
+                ).fetchall()
+
+            if not rows:
+                rows = conn.execute(
+                    f"{select_prefix} {where_sql} ORDER BY RANDOM() LIMIT ?",
+                    [*params, safe_limit],
+                ).fetchall()
+
+            book_ids = [int(r["id"]) for r in rows]
+            tags_by_book = self._fetch_tags_for_books(conn, book_ids, simplified=simplified, opencc_mode=opencc_mode)
+
+        items = [
+            self._serialize_book_row(r, tags_by_book.get(int(r["id"]), []), simplified=simplified, opencc_mode=opencc_mode)
+            for r in rows
+        ]
+        return {
+            "pool_total": pool_total,
             "items": items,
         }
 
