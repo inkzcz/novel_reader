@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.5.2</span>
+              <span id="app-version-badge" class="version-badge">v0.5.3</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -645,6 +645,17 @@
           <input id="input-new-tag-name" type="text" class="input" maxlength="48" placeholder="输入标签名（大小写自动合并，如 题材:科幻、SciFi）" />
           <button type="submit" class="btn btn-primary">新建标签</button>
         </form>
+
+        <div id="dup-tag-sync-panel" class="dup-tag-sync-panel">
+          <div class="dup-tag-sync-row">
+            <label class="toggle-label dup-sync-toggle">
+              <input type="checkbox" id="checkbox-dup-tag-sync" checked />
+              <span><strong>自动同步基本重名小说标签</strong>（如 <code>A</code> 与 <code>A_后缀</code> / <code>A(精校版)</code> 打标与扫描时自动对齐）</span>
+            </label>
+            <button type="button" id="btn-run-dup-tag-sync" class="btn btn-sm btn-surface">立即同步重名标签</button>
+          </div>
+          <div id="dup-tag-sync-summary" class="muted-text dup-sync-summary">正在检测书库重名/多版本分组...</div>
+        </div>
 
         <div id="tag-merge-panel" class="tag-merge-panel">
           <div class="tag-merge-row">

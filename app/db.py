@@ -177,6 +177,12 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_exclude_rules_enabled ON exclude_rules(enabled);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 

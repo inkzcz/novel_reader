@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.5.2 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.5.3 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
@@ -451,6 +451,7 @@
       const modeText = r.mode === "force" ? "强制重扫完成" : "增量扫描完成";
       const extraParts = [];
       if (r.auto_tagged_books > 0) extraParts.push(`自动提取标签 ${r.auto_tagged_books} 册`);
+      if (r.synced_duplicate_books > 0) extraParts.push(`重名同步标签 ${r.synced_duplicate_books} 册`);
       if (r.skipped_empty_files > 0) extraParts.push(`跳过空文件 ${r.skipped_empty_files} 个`);
       if (r.pruned_dirs > 0) extraParts.push(`剪枝目录 ${r.pruned_dirs}`);
       if (r.skipped_excluded_files > 0) extraParts.push(`排除文件 ${r.skipped_excluded_files}`);
@@ -1149,6 +1150,42 @@
       list = [...list].sort((a, b) => (b.last_used_at || "").localeCompare(a.last_used_at || ""));
     }
     return list;
+  }
+
+  function renderDuplicateSyncSummary(statusObj) {
+    const cb = $("checkbox-dup-tag-sync");
+    const sumEl = $("dup-tag-sync-summary");
+    if (!cb || !sumEl || !statusObj) return;
+
+    cb.checked = Boolean(statusObj.enabled);
+    const groups = statusObj.duplicate_groups ?? 0;
+    const booksInGroups = statusObj.books_in_groups ?? 0;
+    const pending = statusObj.synced_books ?? 0;
+    const samples = (statusObj.sample_groups || [])
+      .slice(0, 3)
+      .map((g) => (g.titles || []).slice(0, 2).join(" / "))
+      .filter(Boolean);
+
+    if (groups === 0 && pending === 0) {
+      sumEl.textContent = "当前书库暂未检测到多版本/基本重名书目；后续新放入 A_修订版 等变体版本时将自动继承原书标签。";
+      return;
+    }
+
+    const pendingText =
+      pending > 0
+        ? `当前有 ${pending} 册存在待补齐的标签/作者差异，点击右侧按钮可一键对齐`
+        : "所有重名/多版本书目的标签已保持一致";
+    const sampleText = samples.length ? `（示例：${samples.join("；")}）` : "";
+    sumEl.textContent = `已识别 ${groups} 组（共 ${booksInGroups} 册）基本重名/多版本小说，${pendingText}${sampleText}`;
+  }
+
+  async function loadDuplicateTagSyncStatus() {
+    try {
+      const status = await apiRequest("/api/tags/duplicate-sync");
+      renderDuplicateSyncSummary(status);
+    } catch (_err) {
+      // Non-critical status display
+    }
   }
 
   function renderTagManagerModal() {
@@ -3405,7 +3442,7 @@
       if (bid) openQuickExcludeModal(bid);
     });
 
-    // Tag Manager Modal (with Tag Search, Windowed Infinite Scroll, Merge Target Filter & Unused Cleanup)
+    // Tag Manager Modal (with Tag Search, Windowed Infinite Scroll, Duplicate Sync, Merge Target Filter & Unused Cleanup)
     $("btn-open-tag-manager").addEventListener("click", () => {
       state.mergeSourceTagIds.clear();
       state.tagManagerQuery = "";
@@ -3417,6 +3454,51 @@
       $("input-merge-target-filter").value = "";
       renderTagManagerModal();
       openModal("modal-tag-manager");
+      loadDuplicateTagSyncStatus();
+    });
+
+    $("checkbox-dup-tag-sync").addEventListener("change", async (e) => {
+      const nextEnabled = e.target.checked;
+      try {
+        const res = await apiRequest("/api/tags/duplicate-sync", {
+          method: "POST",
+          body: { enabled: nextEnabled, run_now: nextEnabled },
+        });
+        await loadDuplicateTagSyncStatus();
+        if (nextEnabled && res.sync && res.sync.synced_books > 0) {
+          await refreshAllBookshelfData();
+          renderTagManagerModal();
+          showToast(`已开启重名自动同步，并对齐了 ${res.sync.synced_books} 册变体书目标签`);
+        } else {
+          showToast(nextEnabled ? "已开启基本重名小说自动同步标签" : "已暂停基本重名小说自动同步标签");
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("btn-run-dup-tag-sync").addEventListener("click", async () => {
+      try {
+        const res = await apiRequest("/api/tags/duplicate-sync", {
+          method: "POST",
+          body: { run_now: true },
+        });
+        const s = res.sync || {};
+        await Promise.all([refreshAllBookshelfData(), loadDuplicateTagSyncStatus()]);
+        renderTagManagerModal();
+        if ((s.synced_books || 0) > 0) {
+          showToast(
+            `已同步 ${s.synced_books} 册重名/多版本小说（补齐标签 ${s.added_tag_links || 0} 条${
+              s.filled_authors ? `，补齐作者 ${s.filled_authors} 册` : ""
+            }）`,
+            3200
+          );
+        } else {
+          showToast(`已检查 ${s.duplicate_groups || 0} 组重名书目，标签均已对齐`);
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     $("input-tag-manager-search").addEventListener("input", (e) => {

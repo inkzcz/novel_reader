@@ -17,6 +17,14 @@ from app.db import (
 )
 from app.exclusions import ExclusionMatcher, normalize_exclude_pattern
 from app.parser import SUPPORTED_EXTENSIONS
+from app.title_grouping import (
+    _iter_delimiter_prefixes,
+    extract_base_title_key,
+    resolve_title_groups,
+)
+
+
+DUPLICATE_TAG_SYNC_SETTING_KEY = "duplicate_tag_sync_enabled"
 
 
 class BookRepository:
@@ -577,6 +585,305 @@ class BookRepository:
                 """
             )
             return int(cur.rowcount or 0)
+
+    # --- Similar / Duplicate Base-Title Automatic Tag Synchronization ---
+
+    @staticmethod
+    def is_duplicate_tag_sync_enabled_in_conn(conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ? LIMIT 1",
+            (DUPLICATE_TAG_SYNC_SETTING_KEY,),
+        ).fetchone()
+        if row is None:
+            return True
+        return str(row["value"]).strip().lower() not in {"0", "false", "off", "no"}
+
+    def is_duplicate_tag_sync_enabled(self) -> bool:
+        with self.db.session() as conn:
+            return self.is_duplicate_tag_sync_enabled_in_conn(conn)
+
+    def set_duplicate_tag_sync_enabled(self, enabled: bool) -> bool:
+        now = utc_now_iso()
+        val = "true" if enabled else "false"
+        with self.db.session() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (DUPLICATE_TAG_SYNC_SETTING_KEY, val, now),
+            )
+        return bool(enabled)
+
+    @staticmethod
+    def _find_active_sibling_ids_in_conn(
+        conn: sqlite3.Connection,
+        seed_book_ids: set[int],
+    ) -> set[int]:
+        """Return active sibling book IDs sharing the same base-title group as any seed book (excluding seeds)."""
+        if not seed_book_ids:
+            return set()
+
+        seed_list = sorted(int(x) for x in seed_book_ids if int(x) > 0)
+        if not seed_list:
+            return set()
+
+        ph = ",".join("?" for _ in seed_list)
+        seed_rows = conn.execute(
+            f"SELECT id, title, author, author_norm FROM books WHERE id IN ({ph})",
+            seed_list,
+        ).fetchall()
+        if not seed_rows:
+            return set()
+
+        anchor_stems: set[str] = set()
+        for r in seed_rows:
+            base_k = extract_base_title_key(r["title"])
+            if not base_k:
+                continue
+            prefixes = _iter_delimiter_prefixes(base_k)
+            shortest = prefixes[-1] if prefixes else base_k
+            if shortest:
+                anchor_stems.add(shortest)
+
+        if not anchor_stems:
+            return set()
+
+        like_clauses = " OR ".join("title_norm LIKE ?" for _ in anchor_stems)
+        like_params = [f"%{stem}%" for stem in sorted(anchor_stems)]
+
+        cand_rows = conn.execute(
+            f"""
+            SELECT id, title, author, author_norm
+            FROM books
+            WHERE is_missing = 0
+              AND is_excluded = 0
+              AND file_size > 0
+              AND ({like_clauses})
+            """,
+            like_params,
+        ).fetchall()
+        if len(cand_rows) <= 1:
+            return set()
+
+        author_rows = conn.execute(
+            "SELECT DISTINCT author_norm FROM books WHERE author_norm != '' AND is_excluded = 0"
+        ).fetchall()
+        known_authors = {str(r["author_norm"]) for r in author_rows if r["author_norm"]}
+
+        cand_dicts = [dict(r) for r in cand_rows]
+        seed_id_set = set(seed_list)
+        present_ids = {int(d["id"]) for d in cand_dicts}
+        for sr in seed_rows:
+            if int(sr["id"]) not in present_ids:
+                cand_dicts.append(dict(sr))
+
+        groups = resolve_title_groups(cand_dicts, known_author_norms=known_authors)
+        siblings: set[int] = set()
+        for grp in groups.values():
+            grp_ids = {int(item["id"]) for item in grp}
+            if grp_ids & seed_id_set:
+                siblings.update(grp_ids - seed_id_set)
+
+        active_cand_ids = {int(r["id"]) for r in cand_rows}
+        return siblings & active_cand_ids
+
+    @classmethod
+    def sync_duplicate_book_tags_in_conn(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        include_missing_donors: bool = True,
+        sync_missing_author: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Union tags (and fill empty authors) across books sharing a base title (e.g. 'A' & 'A_后缀')."""
+        rows = conn.execute(
+            """
+            SELECT id, title, filename, author, author_norm, tag_count, is_missing
+            FROM books
+            WHERE is_excluded = 0
+              AND (file_size > 0 OR (is_missing = 1 AND ? = 1))
+            ORDER BY is_missing ASC, id ASC
+            """,
+            (1 if include_missing_donors else 0,),
+        ).fetchall()
+
+        if len(rows) <= 1:
+            return {
+                "duplicate_groups": 0,
+                "books_in_groups": 0,
+                "synced_books": 0,
+                "added_tag_links": 0,
+                "filled_authors": 0,
+                "sample_groups": [],
+            }
+
+        book_dicts = [dict(r) for r in rows]
+        known_authors = {str(b["author_norm"]) for b in book_dicts if b.get("author_norm")}
+        groups = resolve_title_groups(book_dicts, known_author_norms=known_authors)
+
+        candidate_groups: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = []
+        multi_book_ids: list[int] = []
+
+        for base_key, members in groups.items():
+            if len(members) < 2:
+                continue
+            active_members = [m for m in members if int(m.get("is_missing") or 0) == 0]
+            if not active_members:
+                continue
+            if len(active_members) < 2 and not any(
+                int(m.get("tag_count") or 0) > 0 or str(m.get("author") or "").strip()
+                for m in members
+                if int(m.get("is_missing") or 0) == 1
+            ):
+                continue
+            candidate_groups.append((base_key, members, active_members))
+            for m in members:
+                multi_book_ids.append(int(m["id"]))
+
+        if not candidate_groups:
+            return {
+                "duplicate_groups": 0,
+                "books_in_groups": 0,
+                "synced_books": 0,
+                "added_tag_links": 0,
+                "filled_authors": 0,
+                "sample_groups": [],
+            }
+
+        tags_by_book: dict[int, set[int]] = {bid: set() for bid in multi_book_ids}
+        for start in range(0, len(multi_book_ids), 400):
+            chunk = multi_book_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            bt_rows = conn.execute(
+                f"SELECT book_id, tag_id FROM book_tags WHERE book_id IN ({ph})",
+                chunk,
+            ).fetchall()
+            for r in bt_rows:
+                tags_by_book.setdefault(int(r["book_id"]), set()).add(int(r["tag_id"]))
+
+        now = utc_now_iso()
+        synced_books = 0
+        added_tag_links = 0
+        filled_authors = 0
+        tag_use_increments: dict[int, int] = {}
+        sample_groups: list[dict[str, Any]] = []
+
+        active_dup_groups = 0
+        active_books_in_groups = 0
+
+        for base_key, members, active_members in candidate_groups:
+            if len(active_members) >= 2:
+                active_dup_groups += 1
+                active_books_in_groups += len(active_members)
+
+            union_tids: set[int] = set()
+            donor_author = ""
+            for m in members:
+                union_tids.update(tags_by_book.get(int(m["id"]), set()))
+                m_author = str(m.get("author") or "").strip()
+                if m_author and not donor_author:
+                    donor_author = m_author
+
+            group_pending = 0
+            for act in active_members:
+                bid = int(act["id"])
+                curr_tids = tags_by_book.get(bid, set())
+                missing_tids = sorted(union_tids - curr_tids)
+                needs_author = bool(
+                    sync_missing_author and donor_author and not str(act.get("author") or "").strip()
+                )
+
+                if missing_tids or needs_author:
+                    synced_books += 1
+                    group_pending += 1
+
+                if missing_tids:
+                    added_tag_links += len(missing_tids)
+                    if not dry_run:
+                        for tid in missing_tids:
+                            cur = conn.execute(
+                                "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                                (bid, tid, now),
+                            )
+                            if cur.rowcount > 0:
+                                tag_use_increments[tid] = tag_use_increments.get(tid, 0) + 1
+                        conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now, bid))
+
+                if needs_author:
+                    filled_authors += 1
+                    if not dry_run:
+                        conn.execute(
+                            "UPDATE books SET author = ?, author_norm = ?, updated_at = ? WHERE id = ?",
+                            (donor_author, normalize_search_text(donor_author), now, bid),
+                        )
+
+            if len(active_members) >= 2 and len(sample_groups) < 12:
+                sample_groups.append(
+                    {
+                        "base_key": base_key,
+                        "book_count": len(active_members),
+                        "titles": [str(a["title"]) for a in active_members[:4]],
+                        "tag_count": len(union_tids),
+                        "pending_books": group_pending if dry_run else 0,
+                    }
+                )
+
+        if not dry_run and tag_use_increments:
+            for tid, inc in tag_use_increments.items():
+                conn.execute(
+                    "UPDATE tags SET use_count = use_count + ?, last_used_at = ? WHERE id = ?",
+                    (inc, now, tid),
+                )
+
+        return {
+            "duplicate_groups": active_dup_groups,
+            "books_in_groups": active_books_in_groups,
+            "synced_books": synced_books,
+            "added_tag_links": added_tag_links,
+            "filled_authors": filled_authors,
+            "sample_groups": sample_groups,
+        }
+
+    def get_duplicate_tag_sync_status(self) -> dict[str, Any]:
+        with self.db.session() as conn:
+            enabled = self.is_duplicate_tag_sync_enabled_in_conn(conn)
+            preview = self.sync_duplicate_book_tags_in_conn(
+                conn,
+                include_missing_donors=True,
+                sync_missing_author=True,
+                dry_run=True,
+            )
+        return {
+            "enabled": enabled,
+            **preview,
+        }
+
+    def run_duplicate_tag_sync(self, *, enabled: bool | None = None) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.db.session() as conn:
+            if enabled is not None:
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (DUPLICATE_TAG_SYNC_SETTING_KEY, "true" if enabled else "false", now),
+                )
+            curr_enabled = self.is_duplicate_tag_sync_enabled_in_conn(conn)
+            sync_result = self.sync_duplicate_book_tags_in_conn(
+                conn,
+                include_missing_donors=True,
+                sync_missing_author=True,
+                dry_run=False,
+            )
+        return {
+            "enabled": curr_enabled,
+            "sync": sync_result,
+        }
 
     def _get_or_create_tag_in_conn(self, conn: sqlite3.Connection, name: str, color: str = "") -> dict[str, Any]:
         normalized_name, category = parse_tag_category(name)
@@ -1384,7 +1691,12 @@ class BookRepository:
                 conn.execute(f"UPDATE books SET {', '.join(fields)} WHERE id = ?", params)
 
             if "tag_ids" in updates and updates["tag_ids"] is not None:
+                old_tag_ids = {
+                    int(r["tag_id"])
+                    for r in conn.execute("SELECT tag_id FROM book_tags WHERE book_id = ?", (book_id,)).fetchall()
+                }
                 tag_ids = sorted({int(tid) for tid in updates["tag_ids"] if int(tid) > 0})
+                new_tag_set = set(tag_ids)
                 conn.execute("DELETE FROM book_tags WHERE book_id = ?", (book_id,))
                 for tid in tag_ids:
                     conn.execute(
@@ -1394,6 +1706,44 @@ class BookRepository:
                     conn.execute(
                         "UPDATE tags SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
                         (now, tid),
+                    )
+
+                if self.is_duplicate_tag_sync_enabled_in_conn(conn):
+                    sib_ids = sorted(self._find_active_sibling_ids_in_conn(conn, {book_id}))
+                    if sib_ids:
+                        added_tids = sorted(new_tag_set - old_tag_ids)
+                        removed_tids = sorted(old_tag_ids - new_tag_set)
+                        for tid in added_tids:
+                            for sib_id in sib_ids:
+                                conn.execute(
+                                    "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                                    (sib_id, tid, now),
+                                )
+                        if removed_tids:
+                            sib_ph = ",".join("?" for _ in sib_ids)
+                            rem_ph = ",".join("?" for _ in removed_tids)
+                            conn.execute(
+                                f"DELETE FROM book_tags WHERE book_id IN ({sib_ph}) AND tag_id IN ({rem_ph})",
+                                [*sib_ids, *removed_tids],
+                            )
+
+            if (
+                "author" in updates
+                and updates["author"]
+                and str(updates["author"]).strip()
+                and self.is_duplicate_tag_sync_enabled_in_conn(conn)
+            ):
+                clean_author = str(updates["author"]).strip()
+                sib_ids = sorted(self._find_active_sibling_ids_in_conn(conn, {book_id}))
+                if sib_ids:
+                    sib_ph = ",".join("?" for _ in sib_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE books
+                        SET author = ?, author_norm = ?, updated_at = ?
+                        WHERE id IN ({sib_ph}) AND TRIM(author) = ''
+                        """,
+                        [clean_author, normalize_search_text(clean_author), now, *sib_ids],
                     )
 
         return self.get_book(book_id, simplified=simplified, opencc_mode=opencc_mode)
@@ -1435,10 +1785,22 @@ class BookRepository:
                 "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
                 (book_id, resolved_tag_id, now),
             )
-            if cur.rowcount > 0:
+            added_count = int(cur.rowcount or 0)
+
+            if self.is_duplicate_tag_sync_enabled_in_conn(conn):
+                for sib_id in sorted(self._find_active_sibling_ids_in_conn(conn, {book_id})):
+                    sib_cur = conn.execute(
+                        "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
+                        (sib_id, resolved_tag_id, now),
+                    )
+                    if sib_cur.rowcount > 0:
+                        added_count += 1
+                        conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now, sib_id))
+
+            if added_count > 0:
                 conn.execute(
-                    "UPDATE tags SET use_count = use_count + 1, last_used_at = ? WHERE id = ?",
-                    (now, resolved_tag_id),
+                    "UPDATE tags SET use_count = use_count + ?, last_used_at = ? WHERE id = ?",
+                    (added_count, now, resolved_tag_id),
                 )
             else:
                 conn.execute("UPDATE tags SET last_used_at = ? WHERE id = ?", (now, resolved_tag_id))
@@ -1452,8 +1814,18 @@ class BookRepository:
             book_exists = conn.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone()
             if not book_exists:
                 return None
-            conn.execute("DELETE FROM book_tags WHERE book_id = ? AND tag_id = ?", (book_id, tag_id))
-            conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now, book_id))
+            target_ids = [book_id]
+            if self.is_duplicate_tag_sync_enabled_in_conn(conn):
+                target_ids.extend(sorted(self._find_active_sibling_ids_in_conn(conn, {book_id})))
+            id_ph = ",".join("?" for _ in target_ids)
+            conn.execute(
+                f"DELETE FROM book_tags WHERE book_id IN ({id_ph}) AND tag_id = ?",
+                [*target_ids, tag_id],
+            )
+            conn.execute(
+                f"UPDATE books SET updated_at = ? WHERE id IN ({id_ph})",
+                [now, *target_ids],
+            )
         return self.get_book(book_id)
 
     def batch_update_books(self, book_ids: list[int], payload: dict[str, Any]) -> int:
@@ -1502,15 +1874,21 @@ class BookRepository:
                     tag_dict = self._get_or_create_tag_in_conn(conn, str(raw_name))
                     add_tag_set.add(int(tag_dict["id"]))
 
+            tag_target_ids = list(clean_ids)
+            if (add_tag_set or payload.get("remove_tag_ids") or payload.get("remove_tag_names")) and self.is_duplicate_tag_sync_enabled_in_conn(conn):
+                sib_ids = self._find_active_sibling_ids_in_conn(conn, set(clean_ids))
+                if sib_ids:
+                    tag_target_ids = sorted(set(clean_ids) | sib_ids)
+
             for tid in sorted(add_tag_set):
-                for bid in clean_ids:
+                for bid in tag_target_ids:
                     conn.execute(
                         "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
                         (bid, tid, now),
                     )
                 conn.execute(
                     "UPDATE tags SET use_count = use_count + ?, last_used_at = ? WHERE id = ?",
-                    (len(clean_ids), now, tid),
+                    (len(tag_target_ids), now, tid),
                 )
 
             remove_tag_set = {int(tid) for tid in (payload.get("remove_tag_ids") or []) if int(tid) > 0}
@@ -1523,10 +1901,11 @@ class BookRepository:
 
             if remove_tag_set:
                 rem_list = sorted(remove_tag_set)
+                target_ph = ",".join("?" for _ in tag_target_ids)
                 tag_ph = ",".join("?" for _ in rem_list)
                 conn.execute(
-                    f"DELETE FROM book_tags WHERE book_id IN ({placeholders}) AND tag_id IN ({tag_ph})",
-                    [*clean_ids, *rem_list],
+                    f"DELETE FROM book_tags WHERE book_id IN ({target_ph}) AND tag_id IN ({tag_ph})",
+                    [*tag_target_ids, *rem_list],
                 )
 
         return len(clean_ids)

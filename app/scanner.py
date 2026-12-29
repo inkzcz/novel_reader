@@ -20,6 +20,7 @@ from app.parser import (
     extract_leading_txt_hashtags,
     has_effective_content,
 )
+from app.repository import BookRepository
 
 
 _BRACKET_TITLE_AUTHOR_RE = re.compile(
@@ -297,6 +298,8 @@ class LibraryScanner:
         marked_missing = 0
         excluded_hidden = 0
         auto_tagged_books = 0
+        synced_duplicate_books = 0
+        synced_duplicate_tag_links = 0
         cache_invalidated_ids: list[int] = []
 
         if force and self.parser is not None:
@@ -579,6 +582,16 @@ class LibraryScanner:
                     )
                     marked_missing += 1
 
+            if BookRepository.is_duplicate_tag_sync_enabled_in_conn(conn):
+                dup_sync = BookRepository.sync_duplicate_book_tags_in_conn(
+                    conn,
+                    include_missing_donors=True,
+                    sync_missing_author=True,
+                    dry_run=False,
+                )
+                synced_duplicate_books = int(dup_sync["synced_books"])
+                synced_duplicate_tag_links = int(dup_sync["added_tag_links"])
+
         if self.parser is not None and cache_invalidated_ids:
             for bid in cache_invalidated_ids:
                 self.parser.invalidate_book_cache(bid)
@@ -599,6 +612,8 @@ class LibraryScanner:
             "skipped_empty_files": skipped_empty_files,
             "excluded_hidden": excluded_hidden,
             "auto_tagged_books": auto_tagged_books,
+            "synced_duplicate_books": synced_duplicate_books,
+            "synced_duplicate_tag_links": synced_duplicate_tag_links,
             "started_at": started_at,
             "scanned_at": finished_at,
             "duration_ms": duration_ms,

@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.5.2",
+            app_version="0.5.3",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.5.3",
+            app_version="0.5.4",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.5.3")
+            self.assertEqual(health["version"], "0.5.4")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -934,6 +934,106 @@ class NovelReaderTestCase(unittest.TestCase):
         query_ms = (time.perf_counter() - t3) * 1000.0
         self.assertGreater(filtered_books["total"], 0)
         self.assertLess(query_ms, 150.0, f"10k books + 5k tags filtered query took {query_ms:.1f}ms")
+
+    def test_17_in_place_update_and_variant_duplicate_title_auto_tag_sync(self) -> None:
+        books_by_title = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        b_voyage = books_by_title["远航纪事"]
+        b_glacier = books_by_title["冰川考察手记"]
+
+        t_voyage = self.client.post("/api/tags", json={"name": "题材:航海纪实"}).json()["tag"]["id"]
+        t_glacier = self.client.post("/api/tags", json={"name": "题材:极地科考"}).json()["tag"]["id"]
+        self.client.post(f"/api/books/{b_voyage['id']}/tags", json={"tag_id": t_voyage})
+        self.client.post(f"/api/books/{b_glacier['id']}/tags", json={"tag_id": t_glacier})
+
+        # 1) In-place file update (same filename/path, new chapter appended): tags & author stay 100% intact
+        voyage_file = self.novels_dir / "《远航纪事》作者：林海.txt"
+        voyage_file.write_bytes(
+            voyage_file.read_bytes() + "\n第三章 归航灯塔\n远航号在黎明前望见了港口的灯塔。\n".encode("gb18030")
+        )
+        scan1 = self.client.post("/api/library/scan").json()["scan"]
+        self.assertEqual(scan1["updated"], 1)
+        voyage_after_update = self.client.get(f"/api/books/{b_voyage['id']}").json()["book"]
+        self.assertEqual([t["id"] for t in voyage_after_update["tags"]], [t_voyage])
+        self.assertEqual(voyage_after_update["author"], "林海")
+
+        # 2) New variant files 'A_后缀' (arbitrary suffix) & 'A（精校全本）' with different content:
+        #    Must automatically inherit tags AND missing author from '远航纪事' on scan!
+        (self.novels_dir / "远航纪事_书友校对增补.txt").write_text(
+            "第一章 远航启程（校对增补版）\n全新的校对导读与正文补充段落。\n",
+            encoding="utf-8",
+        )
+        (self.novels_dir / "远航纪事（精校全本）.txt").write_text(
+            "第一章 远航启程\n精校全本正文内容与附录。\n",
+            encoding="utf-8",
+        )
+        scan2 = self.client.post("/api/library/scan").json()["scan"]
+        self.assertEqual(scan2["added"], 2)
+        self.assertGreaterEqual(scan2["synced_duplicate_books"], 2)
+
+        all_books = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        v_ext = all_books["远航纪事_书友校对增补"]
+        v_fine = all_books["远航纪事（精校全本）"]
+        self.assertEqual([t["id"] for t in v_ext["tags"]], [t_voyage])
+        self.assertEqual([t["id"] for t in v_fine["tags"]], [t_voyage])
+        self.assertEqual(v_ext["author"], "林海")
+        self.assertEqual(v_fine["author"], "林海")
+
+        # 3) Real-time tag attach & detach on 'A' automatically propagates to 'A_后缀' & 'A（精校全本）'
+        t_classic = self.client.post("/api/tags", json={"name": "专题:年度必读"}).json()["tag"]["id"]
+        self.client.post(f"/api/books/{b_voyage['id']}/tags", json={"tag_id": t_classic})
+
+        v_ext_after_add = self.client.get(f"/api/books/{v_ext['id']}").json()["book"]
+        self.assertEqual({t["id"] for t in v_ext_after_add["tags"]}, {t_voyage, t_classic})
+
+        # Detaching t_classic from v_ext removes it across the group and does NOT resurrect on rescan
+        self.client.delete(f"/api/books/{v_ext['id']}/tags/{t_classic}")
+        self.client.post("/api/library/scan")
+        voyage_after_del = self.client.get(f"/api/books/{b_voyage['id']}").json()["book"]
+        self.assertEqual([t["id"] for t in voyage_after_del["tags"]], [t_voyage])
+
+        # 4) Original 'A.txt' deleted on disk & replaced by modified 'A_v2.txt': inherits tags from missing donor!
+        (self.novels_dir / "冰川考察手记.txt").unlink()
+        (self.novels_dir / "冰川考察手记_v2修订版.txt").write_text(
+            "第一章 冰芯钻探（第二版）\n新增了南极冰盖对比数据与全新章节。\n",
+            encoding="utf-8",
+        )
+        self.client.post("/api/library/scan")
+        all_books_2 = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        self.assertIn("冰川考察手记_v2修订版", all_books_2)
+        self.assertEqual([t["id"] for t in all_books_2["冰川考察手记_v2修订版"]["tags"]], [t_glacier])
+
+        # 5) False-positive guard: '林海_北极手记' and '林海_赤道手记' (author prefix) must NOT sync tags!
+        (self.novels_dir / "林海_北极手记.txt").write_text("第一章 北极\n北极观测内容。\n", encoding="utf-8")
+        (self.novels_dir / "林海_赤道手记.txt").write_text("第一章 赤道\n赤道观测内容。\n", encoding="utf-8")
+        self.client.post("/api/library/scan")
+        all_books_3 = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        t_arctic = self.client.post("/api/tags", json={"name": "地区:北极"}).json()["tag"]["id"]
+        self.client.post(f"/api/books/{all_books_3['林海_北极手记']['id']}/tags", json={"tag_id": t_arctic})
+
+        equator_book = self.client.get(f"/api/books/{all_books_3['林海_赤道手记']['id']}").json()["book"]
+        self.assertNotIn(t_arctic, {t["id"] for t in equator_book["tags"]})
+        self.assertNotIn(t_voyage, {t["id"] for t in equator_book["tags"]})
+
+        # 6) Toggle off -> tag one variant only -> manual run_now aligns siblings cleanly
+        self.client.post("/api/tags/duplicate-sync", json={"enabled": False, "run_now": False})
+        t_manual = self.client.post("/api/tags", json={"name": "版本:待校"}).json()["tag"]["id"]
+        self.client.post(f"/api/books/{b_voyage['id']}/tags", json={"tag_id": t_manual})
+        self.assertNotIn(
+            t_manual,
+            {t["id"] for t in self.client.get(f"/api/books/{v_ext['id']}").json()["book"]["tags"]},
+        )
+
+        status_preview = self.client.get("/api/tags/duplicate-sync").json()
+        self.assertFalse(status_preview["enabled"])
+        self.assertGreaterEqual(status_preview["synced_books"], 2)
+
+        sync_exec = self.client.post("/api/tags/duplicate-sync", json={"enabled": True, "run_now": True}).json()
+        self.assertTrue(sync_exec["enabled"])
+        self.assertGreaterEqual(sync_exec["sync"]["synced_books"], 2)
+        self.assertIn(
+            t_manual,
+            {t["id"] for t in self.client.get(f"/api/books/{v_ext['id']}").json()["book"]["tags"]},
+        )
 
 
 if __name__ == "__main__":
