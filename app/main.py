@@ -37,6 +37,11 @@ class TagMergeRequest(BaseModel):
     target_tag_id: int = Field(..., gt=0)
 
 
+class DuplicateTagSyncRequest(BaseModel):
+    enabled: bool | None = None
+    run_now: bool = Field(default=True)
+
+
 class ExcludeRuleCreateRequest(BaseModel):
     pattern: str = Field(..., min_length=1, max_length=200)
     rule_type: str = Field(default="auto", max_length=16)
@@ -305,6 +310,20 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     def delete_unused_tags() -> dict[str, Any]:
         removed = repo.purge_unused_tags()
         return {"removed": removed, "stats": repo.get_library_stats()}
+
+    @application.get("/api/tags/duplicate-sync")
+    def get_duplicate_tag_sync_status() -> dict[str, Any]:
+        return repo.get_duplicate_tag_sync_status()
+
+    @application.post("/api/tags/duplicate-sync")
+    def update_or_run_duplicate_tag_sync(req: DuplicateTagSyncRequest) -> dict[str, Any]:
+        if not req.run_now and req.enabled is not None:
+            new_enabled = repo.set_duplicate_tag_sync_enabled(req.enabled)
+            status = repo.get_duplicate_tag_sync_status()
+            return {"enabled": new_enabled, "sync": None, "status": status, "stats": repo.get_library_stats()}
+
+        result = repo.run_duplicate_tag_sync(enabled=req.enabled)
+        return {**result, "stats": repo.get_library_stats()}
 
     @application.post("/api/tags", status_code=201)
     def create_tag(req: TagCreateRequest) -> dict[str, Any]:

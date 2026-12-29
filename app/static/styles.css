@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.5.2 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
+   novel_reader v0.5.3 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
    Zero External CDN
    ========================================================= */
 
@@ -1954,6 +1954,40 @@ body {
   border-radius: 10px;
   background: var(--ui-accent-soft);
   border: 1px solid var(--ui-accent-border);
+}
+
+.dup-tag-sync-panel {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid var(--ui-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dup-tag-sync-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dup-sync-toggle {
+  font-size: 12.5px;
+}
+
+.dup-sync-toggle code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ui-subtle);
+}
+
+.dup-sync-summary {
+  font-size: 12px;
 }
 
 .tag-merge-row {
