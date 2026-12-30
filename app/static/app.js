@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.5.3 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.6.0 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
@@ -97,6 +97,9 @@
     tagManagerSort: "popular",
     tagManagerLimit: TAG_MANAGER_STEP,
     tagManagerFilteredTotal: 0,
+    tagAliases: [],
+    tagAliasTotal: 0,
+    tagAliasQuery: "",
     mergeTargetQuery: "",
     editTagQuery: "",
     editTagLimit: MODAL_TAG_DEFAULT_LIMIT,
@@ -451,6 +454,7 @@
       const modeText = r.mode === "force" ? "强制重扫完成" : "增量扫描完成";
       const extraParts = [];
       if (r.auto_tagged_books > 0) extraParts.push(`自动提取标签 ${r.auto_tagged_books} 册`);
+      if (r.alias_redirected_count > 0) extraParts.push(`命中合并映射 ${r.alias_redirected_count} 次`);
       if (r.synced_duplicate_books > 0) extraParts.push(`重名同步标签 ${r.synced_duplicate_books} 册`);
       if (r.skipped_empty_files > 0) extraParts.push(`跳过空文件 ${r.skipped_empty_files} 个`);
       if (r.pruned_dirs > 0) extraParts.push(`剪枝目录 ${r.pruned_dirs}`);
@@ -1185,6 +1189,68 @@
       renderDuplicateSyncSummary(status);
     } catch (_err) {
       // Non-critical status display
+    }
+  }
+
+  function renderTagAliasesList() {
+    const countEl = $("tag-aliases-count");
+    const listEl = $("tag-aliases-list");
+    if (!countEl || !listEl) return;
+
+    countEl.textContent = `(${state.tagAliasTotal})`;
+    if (!state.tagAliases.length) {
+      listEl.innerHTML = state.tagAliasQuery.trim()
+        ? '<span class="muted-text">未找到匹配的合并记录</span>'
+        : '<span class="muted-text">暂无合并记录。合并标签后将自动记录在此处，防止重新扫描复原旧标签。</span>';
+      return;
+    }
+
+    const originLabels = {
+      merge: "手动合并",
+      rename_merge: "改名合并",
+    };
+
+    listEl.innerHTML = state.tagAliases
+      .map((a) => {
+        const originLabel = originLabels[a.origin] || "合并映射";
+        const dateStr = (a.created_at || "").slice(0, 10);
+        const srcLabel = a.display_alias_name || a.alias_name;
+        const tgtLabel = a.display_target_tag_name || a.target_tag_name;
+        return `
+        <div class="tag-alias-item">
+          <div style="min-width:0;flex:1;">
+            <div>
+              <span style="text-decoration:line-through;color:var(--ui-text-secondary);">${escapeHtml(srcLabel)}</span>
+              <span class="tag-alias-arrow">→</span>
+              <strong>${escapeHtml(tgtLabel)}</strong>
+              <span class="rule-type-badge" style="margin-left:4px;">${originLabel}</span>
+            </div>
+            <div class="tag-alias-meta">
+              迁移书目 ${a.affected_books} 册${dateStr ? ` · ${dateStr}` : ""}
+            </div>
+          </div>
+          <button type="button" class="btn btn-sm btn-danger-outline" data-delete-tag-alias="${a.id}" title="移除该别名映射规则（此后该旧标签可作为独立标签重新创建）">
+            移除规则
+          </button>
+        </div>`;
+      })
+      .join("");
+  }
+
+  async function loadTagAliases() {
+    try {
+      const params = new URLSearchParams({
+        q: state.tagAliasQuery.trim(),
+        limit: "200",
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const data = await apiRequest(`/api/tags/aliases?${params.toString()}`);
+      state.tagAliases = data.items || [];
+      state.tagAliasTotal = data.total ?? state.tagAliases.length;
+      renderTagAliasesList();
+    } catch (_err) {
+      // Non-critical list
     }
   }
 
@@ -3449,12 +3515,15 @@
       state.tagManagerSort = "popular";
       state.tagManagerLimit = TAG_MANAGER_STEP;
       state.mergeTargetQuery = "";
+      state.tagAliasQuery = "";
       $("input-tag-manager-search").value = "";
       $("select-tag-manager-sort").value = "popular";
       $("input-merge-target-filter").value = "";
+      if ($("input-alias-search")) $("input-alias-search").value = "";
       renderTagManagerModal();
       openModal("modal-tag-manager");
       loadDuplicateTagSyncStatus();
+      loadTagAliases();
     });
 
     $("checkbox-dup-tag-sync").addEventListener("change", async (e) => {
@@ -3586,7 +3655,7 @@
       const targetName = targetTag ? targetTag.name : `#${targetId}`;
       if (
         !window.confirm(
-          `确定将已选的 ${sourceIds.length} 个源标签合并到「${targetName}」吗？（所有关联书目将无损迁移并自动去重，源标签随后删除）`
+          `确定将已选的 ${sourceIds.length} 个源标签合并到「${targetName}」吗？（所有关联书目将无损迁移并自动去重，同时保留合并映射记录，后续重新扫描不会再复原旧标签）`
         )
       ) {
         return;
@@ -3613,13 +3682,44 @@
           }
         });
         state.mergeSourceTagIds.clear();
-        await refreshAllBookshelfData();
+        await Promise.all([refreshAllBookshelfData(), loadTagAliases()]);
         renderTagManagerModal();
-        showToast(`已合并 ${res.merged_source_ids.length} 个标签至「${res.target_tag.name}」（覆盖 ${res.affected_books} 册）`);
+        showToast(
+          `已合并 ${res.merged_source_ids.length} 个标签至「${res.target_tag.name}」（覆盖 ${res.affected_books} 册，已记录映射防复原）`
+        );
       } catch (err) {
         showToast(err.message);
       }
     });
+
+    let aliasSearchTimer = null;
+    if ($("input-alias-search")) {
+      $("input-alias-search").addEventListener("input", (e) => {
+        state.tagAliasQuery = e.target.value;
+        clearTimeout(aliasSearchTimer);
+        aliasSearchTimer = setTimeout(() => {
+          loadTagAliases();
+        }, 180);
+      });
+    }
+
+    if ($("tag-aliases-list")) {
+      $("tag-aliases-list").addEventListener("click", async (e) => {
+        const delBtn = e.target.closest("[data-delete-tag-alias]");
+        if (!delBtn) return;
+        const aliasId = Number(delBtn.dataset.deleteTagAlias);
+        if (!window.confirm("确定移除该合并映射规则吗？（移除后，若后续扫描或手动输入该旧标签名，将允许其作为独立标签重新创建）")) {
+          return;
+        }
+        try {
+          await apiRequest(`/api/tags/aliases/${aliasId}`, { method: "DELETE" });
+          await loadTagAliases();
+          showToast("已移除该合并映射规则");
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    }
 
     $("tag-manager-list").addEventListener("change", (e) => {
       const cb = e.target.closest("[data-merge-src-tag]");
@@ -3652,7 +3752,11 @@
         input.value = "";
         await Promise.all([loadTags(), loadStats()]);
         renderTagManagerModal();
-        showToast(existedBefore ? `已归一化匹配现有标签「${res.tag.name}」` : `标签「${res.tag.name}」已创建`);
+        if (res.redirected_from) {
+          showToast(`「${res.redirected_from}」已按合并记录映射至「${res.tag.name}」`);
+        } else {
+          showToast(existedBefore ? `已归一化匹配现有标签「${res.tag.name}」` : `标签「${res.tag.name}」已创建`);
+        }
       } catch (err) {
         showToast(err.message);
       }
@@ -3675,7 +3779,7 @@
             method: "PATCH",
             body: { name: nextName.trim() },
           });
-          await refreshAllBookshelfData();
+          await Promise.all([refreshAllBookshelfData(), loadTagAliases()]);
           renderTagManagerModal();
           showToast(`已更新为「${res.tag.name}」`);
         } catch (err) {
@@ -4097,7 +4201,9 @@
         syncUpdatedBookInState(res.book);
         await loadTags();
         renderReaderBookControls();
-        showToast("标签已关联");
+        showToast(
+          res.redirected_from ? `「${res.redirected_from}」已按合并记录映射关联` : "标签已关联"
+        );
       } catch (err) {
         showToast(err.message);
       }

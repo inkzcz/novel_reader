@@ -325,11 +325,27 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         result = repo.run_duplicate_tag_sync(enabled=req.enabled)
         return {**result, "stats": repo.get_library_stats()}
 
+    @application.get("/api/tags/aliases")
+    def list_tag_aliases(
+        q: str = Query(default=""),
+        limit: int = Query(default=200, ge=1, le=500),
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        return repo.list_tag_aliases(q=q, limit=limit, simplified=simplified, opencc_mode=mode)
+
+    @application.delete("/api/tags/aliases/{alias_id}")
+    def delete_tag_alias(alias_id: int) -> dict[str, Any]:
+        ok = repo.delete_tag_alias(alias_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="合并记录不存在。")
+        return {"deleted": True, "stats": repo.get_library_stats()}
+
     @application.post("/api/tags", status_code=201)
     def create_tag(req: TagCreateRequest) -> dict[str, Any]:
         try:
-            tag = repo.create_or_get_tag(req.name, color=req.color)
-            return {"tag": tag}
+            tag, redirected_from = repo.create_or_get_tag_with_meta(req.name, color=req.color)
+            return {"tag": tag, "redirected_from": redirected_from}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -498,12 +514,17 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @application.post("/api/books/{book_id}/tags")
     def attach_book_tag(book_id: int, req: BookAttachTagRequest) -> dict[str, Any]:
         try:
-            updated = repo.attach_tag_to_book(book_id, tag_id=req.tag_id, tag_name=req.name, color=req.color)
+            updated, redirected_from = repo.attach_tag_to_book_with_meta(
+                book_id,
+                tag_id=req.tag_id,
+                tag_name=req.name,
+                color=req.color,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not updated:
             raise HTTPException(status_code=404, detail="书目不存在。")
-        return {"book": updated}
+        return {"book": updated, "redirected_from": redirected_from}
 
     @application.delete("/api/books/{book_id}/tags/{tag_id}")
     def detach_book_tag(book_id: int, tag_id: int) -> dict[str, Any]:

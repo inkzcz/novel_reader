@@ -150,10 +150,12 @@ class LibraryScanner:
         book_id: int,
         raw_tags: list[str],
         tag_cache_by_norm: dict[str, int],
+        alias_map_by_norm: dict[str, int],
         now: str,
-    ) -> int:
-        """Supplementarily attach extracted #tags using case-insensitive & Simp/Trad canonical normalization."""
+    ) -> tuple[int, int]:
+        """Attach extracted #tags using case/Simp-Trad normalization and persisted merge alias redirects."""
         bound = 0
+        redirected = 0
         for raw in raw_tags:
             parsed_name, category = parse_tag_category(raw)
             if not parsed_name:
@@ -162,24 +164,29 @@ class LibraryScanner:
             if not canon:
                 continue
 
-            tag_id = tag_cache_by_norm.get(canon)
-            if tag_id is None:
-                existing = conn.execute(
-                    "SELECT id FROM tags WHERE name_norm = ? OR LOWER(name) = LOWER(?) LIMIT 1",
-                    (canon, parsed_name),
-                ).fetchone()
-                if existing is not None:
-                    tag_id = int(existing["id"])
-                else:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO tags (name, name_norm, category, color, use_count, last_used_at, created_at)
-                        VALUES (?, ?, ?, '', 0, ?, ?)
-                        """,
-                        (parsed_name, canon, category, now, now),
-                    )
-                    tag_id = int(cur.lastrowid)
-                tag_cache_by_norm[canon] = tag_id
+            # Intercept previously merged alias names first so deleted source tags never resurrect on rescan
+            tag_id = alias_map_by_norm.get(canon)
+            if tag_id is not None:
+                redirected += 1
+            else:
+                tag_id = tag_cache_by_norm.get(canon)
+                if tag_id is None:
+                    existing = conn.execute(
+                        "SELECT id FROM tags WHERE name_norm = ? OR LOWER(name) = LOWER(?) LIMIT 1",
+                        (canon, parsed_name),
+                    ).fetchone()
+                    if existing is not None:
+                        tag_id = int(existing["id"])
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO tags (name, name_norm, category, color, use_count, last_used_at, created_at)
+                            VALUES (?, ?, ?, '', 0, ?, ?)
+                            """,
+                            (parsed_name, canon, category, now, now),
+                        )
+                        tag_id = int(cur.lastrowid)
+                    tag_cache_by_norm[canon] = tag_id
 
             ins = conn.execute(
                 "INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at) VALUES (?, ?, ?)",
@@ -191,7 +198,7 @@ class LibraryScanner:
                     (now, tag_id),
                 )
                 bound += 1
-        return bound
+        return bound, redirected
 
     def scan(self, force: bool = False, *, _from_worker: bool = False) -> dict[str, Any]:
         with self._run_lock:
@@ -298,6 +305,7 @@ class LibraryScanner:
         marked_missing = 0
         excluded_hidden = 0
         auto_tagged_books = 0
+        alias_redirected_count = 0
         synced_duplicate_books = 0
         synced_duplicate_tag_links = 0
         cache_invalidated_ids: list[int] = []
@@ -322,6 +330,10 @@ class LibraryScanner:
             tag_cache_by_norm: dict[str, int] = {
                 r["name_norm"]: int(r["id"])
                 for r in conn.execute("SELECT id, name_norm FROM tags").fetchall()
+            }
+            alias_map_by_norm: dict[str, int] = {
+                r["alias_norm"]: int(r["target_tag_id"])
+                for r in conn.execute("SELECT alias_norm, target_tag_id FROM tag_aliases").fetchall()
             }
 
             now = utc_now_iso()
@@ -384,7 +396,10 @@ class LibraryScanner:
                         if needs_auto_tag_backfill:
                             found_tags = extract_leading_txt_hashtags(full_path)
                             if found_tags:
-                                bound = self._bind_extracted_tags_in_conn(conn, rid, found_tags, tag_cache_by_norm, now)
+                                bound, redir = self._bind_extracted_tags_in_conn(
+                                    conn, rid, found_tags, tag_cache_by_norm, alias_map_by_norm, now
+                                )
+                                alias_redirected_count += redir
                                 if bound > 0:
                                     auto_tagged_books += 1
                             conn.execute("UPDATE books SET auto_tag_scanned = 1 WHERE id = ?", (rid,))
@@ -395,7 +410,10 @@ class LibraryScanner:
                         if needs_auto_tag_backfill:
                             found_tags = extract_leading_txt_hashtags(full_path)
                             if found_tags:
-                                bound = self._bind_extracted_tags_in_conn(conn, rid, found_tags, tag_cache_by_norm, now)
+                                bound, redir = self._bind_extracted_tags_in_conn(
+                                    conn, rid, found_tags, tag_cache_by_norm, alias_map_by_norm, now
+                                )
+                                alias_redirected_count += redir
                                 if bound > 0:
                                     auto_tagged_books += 1
                         conn.execute(
@@ -450,7 +468,10 @@ class LibraryScanner:
                     if ext == ".txt":
                         found_tags = extract_leading_txt_hashtags(full_path)
                         if found_tags:
-                            bound = self._bind_extracted_tags_in_conn(conn, rid, found_tags, tag_cache_by_norm, now)
+                            bound, redir = self._bind_extracted_tags_in_conn(
+                                conn, rid, found_tags, tag_cache_by_norm, alias_map_by_norm, now
+                            )
+                            alias_redirected_count += redir
                             if bound > 0:
                                 auto_tagged_books += 1
 
@@ -520,9 +541,10 @@ class LibraryScanner:
                     if ext == ".txt":
                         found_tags = extract_leading_txt_hashtags(full_path)
                         if found_tags:
-                            bound = self._bind_extracted_tags_in_conn(
-                                conn, target_book_id, found_tags, tag_cache_by_norm, now
+                            bound, redir = self._bind_extracted_tags_in_conn(
+                                conn, target_book_id, found_tags, tag_cache_by_norm, alias_map_by_norm, now
                             )
+                            alias_redirected_count += redir
                             if bound > 0:
                                 auto_tagged_books += 1
                     relinked += 1
@@ -560,9 +582,10 @@ class LibraryScanner:
                     if ext == ".txt":
                         found_tags = extract_leading_txt_hashtags(full_path)
                         if found_tags:
-                            bound = self._bind_extracted_tags_in_conn(
-                                conn, new_book_id, found_tags, tag_cache_by_norm, now
+                            bound, redir = self._bind_extracted_tags_in_conn(
+                                conn, new_book_id, found_tags, tag_cache_by_norm, alias_map_by_norm, now
                             )
+                            alias_redirected_count += redir
                             if bound > 0:
                                 auto_tagged_books += 1
                     added += 1
@@ -612,6 +635,7 @@ class LibraryScanner:
             "skipped_empty_files": skipped_empty_files,
             "excluded_hidden": excluded_hidden,
             "auto_tagged_books": auto_tagged_books,
+            "alias_redirected_count": alias_redirected_count,
             "synced_duplicate_books": synced_duplicate_books,
             "synced_duplicate_tag_links": synced_duplicate_tag_links,
             "started_at": started_at,

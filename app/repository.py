@@ -80,6 +80,7 @@ class BookRepository:
             ).fetchone()
 
             tag_row = conn.execute("SELECT COUNT(*) AS cnt FROM tags").fetchone()
+            tag_alias_row = conn.execute("SELECT COUNT(*) AS cnt FROM tag_aliases").fetchone()
             excl_rule_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM exclude_rules WHERE enabled = 1"
             ).fetchone()
@@ -101,6 +102,7 @@ class BookRepository:
             "empty_count": int(row["empty_count"] or 0),
             "untagged": int(row["untagged"] or 0),
             "tag_count": int(tag_row["cnt"] or 0),
+            "tag_alias_count": int(tag_alias_row["cnt"] or 0),
             "exclude_rule_count": int(excl_rule_row["cnt"] or 0),
         }
 
@@ -885,7 +887,145 @@ class BookRepository:
             "sync": sync_result,
         }
 
-    def _get_or_create_tag_in_conn(self, conn: sqlite3.Connection, name: str, color: str = "") -> dict[str, Any]:
+    @staticmethod
+    def _record_tag_alias_in_conn(
+        conn: sqlite3.Connection,
+        *,
+        alias_name: str,
+        alias_norm: str,
+        target_tag_id: int,
+        target_norm: str,
+        origin: str = "merge",
+        affected_books: int = 0,
+        migrated_links: int = 0,
+        now: str,
+    ) -> dict[str, Any] | None:
+        """Persist a merged tag alias mapping so subsequent rescans/inputs never recreate the deleted tag."""
+        clean_name = alias_name.strip()
+        clean_norm = alias_norm.strip()
+        if not clean_name or not clean_norm or clean_norm == target_norm:
+            return None
+
+        # Flatten any existing aliases that pointed to this source tag (chain A -> B -> C becomes A -> C)
+        conn.execute(
+            """
+            INSERT INTO tag_aliases (
+                alias_name, alias_norm, target_tag_id, origin,
+                affected_books, migrated_links, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(alias_norm) DO UPDATE SET
+                alias_name = excluded.alias_name,
+                target_tag_id = excluded.target_tag_id,
+                origin = excluded.origin,
+                affected_books = excluded.affected_books,
+                migrated_links = excluded.migrated_links,
+                created_at = excluded.created_at
+            """,
+            (
+                clean_name,
+                clean_norm,
+                int(target_tag_id),
+                origin,
+                max(0, int(affected_books)),
+                max(0, int(migrated_links)),
+                now,
+            ),
+        )
+        return {
+            "alias_name": clean_name,
+            "alias_norm": clean_norm,
+            "target_tag_id": int(target_tag_id),
+            "origin": origin,
+            "affected_books": max(0, int(affected_books)),
+            "migrated_links": max(0, int(migrated_links)),
+            "created_at": now,
+        }
+
+    def list_tag_aliases(
+        self,
+        q: str = "",
+        limit: int = 200,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> dict[str, Any]:
+        safe_limit = max(1, min(500, int(limit)))
+        q_stripped = q.strip()
+        q_norm = canonical_tag_key(q_stripped)
+
+        params: list[Any] = []
+        where_sql = ""
+        if q_norm:
+            where_sql = (
+                "WHERE (a.alias_norm LIKE ? OR LOWER(a.alias_name) LIKE LOWER(?) "
+                "OR t.name_norm LIKE ? OR LOWER(t.name) LIKE LOWER(?))"
+            )
+            params.extend([f"%{q_norm}%", f"%{q_stripped}%", f"%{q_norm}%", f"%{q_stripped}%"])
+
+        with self.db.session() as conn:
+            total_row = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM tag_aliases a
+                JOIN tags t ON t.id = a.target_tag_id
+                {where_sql}
+                """,
+                params,
+            ).fetchone()
+            total = int(total_row["cnt"] or 0)
+
+            rows = conn.execute(
+                f"""
+                SELECT
+                    a.id,
+                    a.alias_name,
+                    a.alias_norm,
+                    a.target_tag_id,
+                    a.origin,
+                    a.affected_books,
+                    a.migrated_links,
+                    a.created_at,
+                    t.name AS target_tag_name
+                FROM tag_aliases a
+                JOIN tags t ON t.id = a.target_tag_id
+                {where_sql}
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT ?
+                """,
+                [*params, safe_limit],
+            ).fetchall()
+
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            aname = r["alias_name"]
+            tname = r["target_tag_name"]
+            items.append(
+                {
+                    "id": int(r["id"]),
+                    "alias_name": aname,
+                    "display_alias_name": to_simplified(aname, opencc_mode) if simplified else aname,
+                    "alias_norm": r["alias_norm"],
+                    "target_tag_id": int(r["target_tag_id"]),
+                    "target_tag_name": tname,
+                    "display_target_tag_name": to_simplified(tname, opencc_mode) if simplified else tname,
+                    "origin": r["origin"],
+                    "affected_books": int(r["affected_books"] or 0),
+                    "migrated_links": int(r["migrated_links"] or 0),
+                    "created_at": r["created_at"],
+                }
+            )
+        return {"items": items, "total": total}
+
+    def delete_tag_alias(self, alias_id: int) -> bool:
+        with self.db.session() as conn:
+            cur = conn.execute("DELETE FROM tag_aliases WHERE id = ?", (int(alias_id),))
+            return cur.rowcount > 0
+
+    def _get_or_create_tag_with_meta_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        name: str,
+        color: str = "",
+    ) -> tuple[dict[str, Any], str | None]:
         normalized_name, category = parse_tag_category(name)
         if not normalized_name:
             raise ValueError("Tag 名称不能为空。")
@@ -901,7 +1041,22 @@ class BookRepository:
             (name_norm, normalized_name),
         ).fetchone()
         if existing:
-            return dict(existing)
+            return dict(existing), None
+
+        # Check persisted merge alias mapping so merged-away tag names redirect instead of being recreated
+        alias_row = conn.execute(
+            """
+            SELECT a.alias_name, t.*
+            FROM tag_aliases a
+            JOIN tags t ON t.id = a.target_tag_id
+            WHERE a.alias_norm = ?
+            LIMIT 1
+            """,
+            (name_norm,),
+        ).fetchone()
+        if alias_row is not None:
+            target_dict = {k: alias_row[k] for k in alias_row.keys() if k != "alias_name"}
+            return target_dict, normalized_name
 
         now = utc_now_iso()
         cur = conn.execute(
@@ -912,11 +1067,19 @@ class BookRepository:
             (normalized_name, name_norm, category, color.strip(), now, now),
         )
         created = conn.execute("SELECT * FROM tags WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(created)
+        return dict(created), None
+
+    def _get_or_create_tag_in_conn(self, conn: sqlite3.Connection, name: str, color: str = "") -> dict[str, Any]:
+        tag_dict, _ = self._get_or_create_tag_with_meta_in_conn(conn, name=name, color=color)
+        return tag_dict
 
     def create_or_get_tag(self, name: str, color: str = "") -> dict[str, Any]:
         with self.db.session() as conn:
             return self._get_or_create_tag_in_conn(conn, name=name, color=color)
+
+    def create_or_get_tag_with_meta(self, name: str, color: str = "") -> tuple[dict[str, Any], str | None]:
+        with self.db.session() as conn:
+            return self._get_or_create_tag_with_meta_in_conn(conn, name=name, color=color)
 
     def update_tag(self, tag_id: int, name: str | None = None, color: str | None = None) -> dict[str, Any] | None:
         with self.db.session() as conn:
@@ -940,21 +1103,59 @@ class BookRepository:
                 (new_norm, parsed_name, tag_id),
             ).fetchone()
 
+            if conflict is None:
+                alias_conflict = conn.execute(
+                    """
+                    SELECT t.*
+                    FROM tag_aliases a
+                    JOIN tags t ON t.id = a.target_tag_id
+                    WHERE a.alias_norm = ? AND a.target_tag_id != ?
+                    LIMIT 1
+                    """,
+                    (new_norm, tag_id),
+                ).fetchone()
+                if alias_conflict is not None:
+                    conflict = alias_conflict
+
             if conflict is not None:
                 target_id = int(conflict["id"])
+                now = utc_now_iso()
                 affected_books = [
                     int(r["book_id"])
                     for r in conn.execute("SELECT book_id FROM book_tags WHERE tag_id = ?", (tag_id,)).fetchall()
                 ]
-                conn.execute(
+                ins_cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO book_tags (book_id, tag_id, created_at)
                     SELECT book_id, ?, created_at FROM book_tags WHERE tag_id = ?
                     """,
                     (target_id, tag_id),
                 )
+                migrated_links = int(ins_cur.rowcount or 0)
+
+                # Flatten any existing aliases targeting tag_id to target_id
+                conn.execute(
+                    "UPDATE tag_aliases SET target_tag_id = ? WHERE target_tag_id = ?",
+                    (target_id, tag_id),
+                )
+                self._record_tag_alias_in_conn(
+                    conn,
+                    alias_name=existing["name"],
+                    alias_norm=existing["name_norm"] or canonical_tag_key(existing["name"]),
+                    target_tag_id=target_id,
+                    target_norm=conflict["name_norm"] or canonical_tag_key(conflict["name"]),
+                    origin="rename_merge",
+                    affected_books=len(affected_books),
+                    migrated_links=migrated_links,
+                    now=now,
+                )
+                conn.execute(
+                    "DELETE FROM tag_aliases WHERE alias_norm = ?",
+                    (conflict["name_norm"] or canonical_tag_key(conflict["name"]),),
+                )
+
                 merged_use = int(conflict["use_count"] or 0) + int(existing["use_count"] or 0)
-                merged_last = max(conflict["last_used_at"] or "", existing["last_used_at"] or "") or utc_now_iso()
+                merged_last = max(conflict["last_used_at"] or "", existing["last_used_at"] or "") or now
                 conn.execute(
                     "UPDATE tags SET use_count = ?, last_used_at = ? WHERE id = ?",
                     (merged_use, merged_last, target_id),
@@ -964,6 +1165,8 @@ class BookRepository:
                 merged_row = conn.execute("SELECT * FROM tags WHERE id = ?", (target_id,)).fetchone()
                 return dict(merged_row)
 
+            # Pure rename: remove any alias whose key now equals the tag's own new canonical key
+            conn.execute("DELETE FROM tag_aliases WHERE alias_norm = ?", (new_norm,))
             conn.execute(
                 """
                 UPDATE tags
@@ -1021,6 +1224,14 @@ class BookRepository:
             found_source_ids = sorted(int(r["id"]) for r in source_rows)
             found_ph = ",".join("?" for _ in found_source_ids)
 
+            source_book_counts: dict[int, int] = {
+                int(r["tag_id"]): int(r["cnt"])
+                for r in conn.execute(
+                    f"SELECT tag_id, COUNT(*) AS cnt FROM book_tags WHERE tag_id IN ({found_ph}) GROUP BY tag_id",
+                    found_source_ids,
+                ).fetchall()
+            }
+
             affected_books = [
                 int(r["book_id"])
                 for r in conn.execute(
@@ -1040,6 +1251,33 @@ class BookRepository:
                 [target_id, *found_source_ids],
             )
             migrated_links = int(ins_cur.rowcount or 0)
+
+            # Flatten any previously recorded aliases that pointed to any merged source tag
+            conn.execute(
+                f"UPDATE tag_aliases SET target_tag_id = ? WHERE target_tag_id IN ({found_ph})",
+                [target_id, *found_source_ids],
+            )
+
+            target_norm = target_row["name_norm"] or canonical_tag_key(target_row["name"])
+            recorded_aliases: list[dict[str, Any]] = []
+            for sr in source_rows:
+                sid = int(sr["id"])
+                rec = self._record_tag_alias_in_conn(
+                    conn,
+                    alias_name=sr["name"],
+                    alias_norm=sr["name_norm"] or canonical_tag_key(sr["name"]),
+                    target_tag_id=target_id,
+                    target_norm=target_norm,
+                    origin="merge",
+                    affected_books=source_book_counts.get(sid, 0),
+                    migrated_links=migrated_links if len(source_rows) == 1 else source_book_counts.get(sid, 0),
+                    now=now,
+                )
+                if rec is not None:
+                    recorded_aliases.append(rec)
+
+            # Guarantee target itself cannot remain as an alias
+            conn.execute("DELETE FROM tag_aliases WHERE alias_norm = ?", (target_norm,))
 
             conn.execute(f"DELETE FROM tags WHERE id IN ({found_ph})", found_source_ids)
             self._resync_book_tag_counts_in_conn(conn, affected_books)
@@ -1071,6 +1309,7 @@ class BookRepository:
             "merged_source_ids": found_source_ids,
             "affected_books": len(affected_books),
             "migrated_links": migrated_links,
+            "recorded_aliases": recorded_aliases,
         }
 
     def delete_tag(self, tag_id: int) -> bool:
@@ -1096,6 +1335,13 @@ class BookRepository:
             row = conn.execute("SELECT id FROM tags WHERE name_norm = ? LIMIT 1", (canon,)).fetchone()
             if row:
                 resolved.append(int(row["id"]))
+                continue
+            alias_row = conn.execute(
+                "SELECT target_tag_id FROM tag_aliases WHERE alias_norm = ? LIMIT 1",
+                (canon,),
+            ).fetchone()
+            if alias_row:
+                resolved.append(int(alias_row["target_tag_id"]))
             else:
                 resolved.append(-1)
         return resolved
@@ -1755,25 +2001,26 @@ class BookRepository:
                 (chapter_count, book_id, chapter_count),
             )
 
-    def attach_tag_to_book(
+    def attach_tag_to_book_with_meta(
         self,
         book_id: int,
         *,
         tag_id: int | None = None,
         tag_name: str | None = None,
         color: str = "",
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, str | None]:
         if tag_id is None and not (tag_name and tag_name.strip()):
             raise ValueError("必须提供 tag_id 或 tag_name。")
 
+        redirected_from: str | None = None
         now = utc_now_iso()
         with self.db.session() as conn:
             book_exists = conn.execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone()
             if not book_exists:
-                return None
+                return None, None
 
             if tag_id is None:
-                tag = self._get_or_create_tag_in_conn(conn, name=tag_name or "", color=color)
+                tag, redirected_from = self._get_or_create_tag_with_meta_in_conn(conn, name=tag_name or "", color=color)
                 resolved_tag_id = int(tag["id"])
             else:
                 resolved_tag_id = int(tag_id)
@@ -1806,7 +2053,23 @@ class BookRepository:
                 conn.execute("UPDATE tags SET last_used_at = ? WHERE id = ?", (now, resolved_tag_id))
             conn.execute("UPDATE books SET updated_at = ? WHERE id = ?", (now, book_id))
 
-        return self.get_book(book_id)
+        return self.get_book(book_id), redirected_from
+
+    def attach_tag_to_book(
+        self,
+        book_id: int,
+        *,
+        tag_id: int | None = None,
+        tag_name: str | None = None,
+        color: str = "",
+    ) -> dict[str, Any] | None:
+        book, _ = self.attach_tag_to_book_with_meta(
+            book_id,
+            tag_id=tag_id,
+            tag_name=tag_name,
+            color=color,
+        )
+        return book
 
     def detach_tag_from_book(self, book_id: int, tag_id: int) -> dict[str, Any] | None:
         now = utc_now_iso()
