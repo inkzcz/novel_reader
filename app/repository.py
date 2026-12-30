@@ -17,6 +17,7 @@ from app.db import (
 )
 from app.exclusions import ExclusionMatcher, normalize_exclude_pattern
 from app.parser import SUPPORTED_EXTENSIONS
+from app.tag_similarity import rank_similar_tags
 from app.title_grouping import (
     _iter_delimiter_prefixes,
     extract_base_title_key,
@@ -568,6 +569,50 @@ class BookRepository:
         if limit and limit > 0:
             return result[: max(1, int(limit))]
         return result
+
+    def find_similar_tags(
+        self,
+        tag_id: int,
+        *,
+        limit: int = 24,
+        simplified: bool = False,
+        opencc_mode: str = "tw2sp",
+    ) -> dict[str, Any] | None:
+        """Recommend tags similar to tag_id by stem, synonyms, edit/char overlap, and book co-occurrence."""
+        all_tags = self.list_tags(simplified=simplified, opencc_mode=opencc_mode, sort="popular")
+        target = next((t for t in all_tags if int(t["id"]) == int(tag_id)), None)
+        if target is None:
+            return None
+
+        with self.db.session() as conn:
+            co_rows = conn.execute(
+                """
+                SELECT bt2.tag_id, COUNT(*) AS shared_cnt
+                FROM book_tags bt1
+                JOIN book_tags bt2 ON bt1.book_id = bt2.book_id
+                JOIN books b ON b.id = bt1.book_id
+                WHERE bt1.tag_id = ?
+                  AND bt2.tag_id != ?
+                  AND b.is_missing = 0
+                  AND b.is_excluded = 0
+                  AND b.file_size > 0
+                GROUP BY bt2.tag_id
+                """,
+                (int(tag_id), int(tag_id)),
+            ).fetchall()
+
+        co_map = {int(r["tag_id"]): int(r["shared_cnt"]) for r in co_rows}
+        items = rank_similar_tags(
+            target,
+            all_tags,
+            cooccurrence_counts=co_map,
+            limit=limit,
+        )
+        return {
+            "target_tag": target,
+            "items": items,
+            "total": len(items),
+        }
 
     def purge_unused_tags(self) -> int:
         """Delete tags that are not linked to any active/existing book."""

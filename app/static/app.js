@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.6.0 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.6.1 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
@@ -100,6 +100,9 @@
     tagAliases: [],
     tagAliasTotal: 0,
     tagAliasQuery: "",
+    similarTagsAnchorId: 0,
+    similarTags: [],
+    similarTagsLoading: false,
     mergeTargetQuery: "",
     editTagQuery: "",
     editTagLimit: MODAL_TAG_DEFAULT_LIMIT,
@@ -111,6 +114,7 @@
     libraryFolders: [],
     quickExcludeBook: null,
     mergeSourceTagIds: new Set(),
+    roamExpandedTagBooks: new Set(),
     totalBooks: 0,
     page: 1,
     pageSize: 36,
@@ -155,6 +159,8 @@
       maxLoadedChapter: 0,
       loadingNextChapter: false,
       loadingPrevChapter: false,
+      lastKnownScrollTop: 0,
+      lastPrependTime: 0,
       streamObserver: null,
       bookmarks: [],
       authorFilter: "",
@@ -1254,6 +1260,135 @@
     }
   }
 
+  function resolveSimilarAnchorTagId(explicitAnchorId = 0) {
+    if (explicitAnchorId > 0 && state.tagById.has(explicitAnchorId)) {
+      return explicitAnchorId;
+    }
+    const targetSel = $("select-merge-target");
+    const targetId = targetSel ? Number(targetSel.value) || 0 : 0;
+    if (targetId > 0 && state.tagById.has(targetId)) {
+      return targetId;
+    }
+    if (state.mergeSourceTagIds.size > 0) {
+      const srcArr = Array.from(state.mergeSourceTagIds);
+      const latestSrc = srcArr[srcArr.length - 1];
+      if (state.tagById.has(latestSrc)) {
+        return latestSrc;
+      }
+    }
+    return 0;
+  }
+
+  function renderSimilarTagsBox() {
+    const boxEl = $("tag-similar-box");
+    const titleEl = $("tag-similar-title");
+    const listEl = $("tag-similar-list");
+    const selectAllBtn = $("btn-select-all-similar");
+    const useAsTargetBtn = $("btn-use-anchor-as-target");
+    if (!boxEl || !titleEl || !listEl || !selectAllBtn || !useAsTargetBtn) return;
+
+    const anchorId = state.similarTagsAnchorId;
+    if (!anchorId || !state.tagById.has(anchorId)) {
+      boxEl.classList.add("hidden");
+      listEl.innerHTML = "";
+      return;
+    }
+
+    const anchorTag = state.tagById.get(anchorId);
+    const anchorLabel = anchorTag.display_name || anchorTag.name;
+    const selectedTarget = Number($("select-merge-target")?.value) || 0;
+    const isTargetAnchor = selectedTarget === anchorId;
+
+    useAsTargetBtn.classList.toggle("hidden", isTargetAnchor);
+    if (!isTargetAnchor) {
+      useAsTargetBtn.textContent = `将「${anchorLabel}」设为保留目标`;
+    }
+
+    boxEl.classList.remove("hidden");
+
+    if (state.similarTagsLoading) {
+      titleEl.textContent = `正在分析与「${anchorLabel}」相近的候选标签...`;
+      selectAllBtn.classList.add("hidden");
+      listEl.innerHTML = "";
+      return;
+    }
+
+    const candidates = (state.similarTags || []).filter(
+      (t) => t.id !== selectedTarget && t.id !== anchorId && state.tagById.has(t.id)
+    );
+
+    if (!candidates.length) {
+      titleEl.textContent = `暂未发现与「${anchorLabel}」相近的其他标签`;
+      selectAllBtn.classList.add("hidden");
+      listEl.innerHTML = '<span class="muted-text" style="font-size:12px;">可直接在下方列表手动搜索勾选需要合并的源标签</span>';
+      return;
+    }
+
+    titleEl.textContent = isTargetAnchor
+      ? `与目标「${anchorLabel}」相近的标签（共 ${candidates.length} 个，点击勾选并入）：`
+      : `与「${anchorLabel}」相近的标签（共 ${candidates.length} 个，点击一并勾选）：`;
+    selectAllBtn.classList.remove("hidden");
+    selectAllBtn.textContent = `全选推荐项 (${candidates.length})`;
+
+    listEl.innerHTML = candidates
+      .map((t) => {
+        const checked = state.mergeSourceTagIds.has(t.id);
+        const cls = checked ? "tag-chip state-include" : "tag-chip";
+        const sym = checked ? "✓ " : "+ ";
+        const reasonPart = t.similarity_reason ? ` · ${escapeHtml(t.similarity_reason)}` : "";
+        const pct = Math.round((t.similarity_score || 0) * 100);
+        return `<button type="button" class="${cls}" data-toggle-similar-src="${t.id}" title="相近度 ${pct}%（点击勾选或取消作为合并源标签）">
+          ${formatTagChipHtml(t, sym)}
+          <small class="tag-sim-reason">(${t.book_count ?? 0}册${reasonPart})</small>
+        </button>`;
+      })
+      .join("");
+  }
+
+  async function loadSimilarTagsForMerge(explicitAnchorId = 0) {
+    const anchorId = resolveSimilarAnchorTagId(explicitAnchorId);
+    if (anchorId <= 0) {
+      state.similarTagsAnchorId = 0;
+      state.similarTags = [];
+      state.similarTagsLoading = false;
+      renderSimilarTagsBox();
+      return;
+    }
+
+    if (
+      anchorId === state.similarTagsAnchorId &&
+      !explicitAnchorId &&
+      !state.similarTagsLoading &&
+      state.similarTags.length > 0
+    ) {
+      renderSimilarTagsBox();
+      return;
+    }
+
+    state.similarTagsAnchorId = anchorId;
+    state.similarTagsLoading = true;
+    renderSimilarTagsBox();
+
+    try {
+      const params = new URLSearchParams({
+        limit: "24",
+        simplified: String(isSimplifiedActive()),
+        mode: activeOpenccMode(),
+      });
+      const data = await apiRequest(`/api/tags/${anchorId}/similar?${params.toString()}`);
+      if (state.similarTagsAnchorId !== anchorId) return;
+      state.similarTags = data.items || [];
+    } catch (_err) {
+      if (state.similarTagsAnchorId !== anchorId) return;
+      state.similarTags = [];
+    } finally {
+      if (state.similarTagsAnchorId === anchorId) {
+        state.similarTagsLoading = false;
+        renderSimilarTagsBox();
+      }
+    }
+  }
+
   function renderTagManagerModal() {
     const listEl = $("tag-manager-list");
     const summaryEl = $("tag-manager-summary");
@@ -1294,6 +1429,7 @@
             </span>
           </label>
           <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button type="button" class="btn btn-sm btn-surface" data-find-similar-tag="${t.id}" title="以该标签为目标查找所有相近标签">找相似</button>
             <button type="button" class="btn btn-sm btn-surface" data-rename-tag="${t.id}" data-tag-name="${escapeHtml(t.name)}">改名</button>
             <button type="button" class="btn btn-sm btn-danger-outline" data-delete-tag="${t.id}">删除</button>
           </div>
@@ -1506,6 +1642,7 @@
       state.roam.items = [];
       state.roam.seenIds.clear();
       state.roam.currentIndex = 0;
+      state.roamExpandedTagBooks.clear();
       $("roam-feed").innerHTML = "";
     }
 
@@ -1522,7 +1659,7 @@
       exclude_tags: Array.from(f.excludeTags).join(","),
       exclude_ids: Array.from(state.roam.seenIds).slice(-240).join(","),
       limit: "6",
-      preview_chars: "480",
+      preview_chars: "1800",
       simplified: String(isSimplifiedActive()),
       mode: activeOpenccMode(),
     });
@@ -1574,22 +1711,31 @@
     const wordsText = formatWordEstimate(book.char_estimate);
     const chapText = book.chapter_count > 0 ? ` · ${book.chapter_count} 章` : "";
 
-    const attachedIds = new Set((book.tags || []).map((t) => t.id));
-    const currentTagsHtml = (book.tags || []).length
-      ? (book.tags || [])
+    const tagsExpanded = state.roamExpandedTagBooks.has(book.id);
+    const allBookTags = book.tags || [];
+    const visibleBookTags = tagsExpanded ? allBookTags : allBookTags.slice(0, 5);
+    const hiddenBookTagCount = Math.max(0, allBookTags.length - visibleBookTags.length);
+    const attachedIds = new Set(allBookTags.map((t) => t.id));
+    const currentTagsHtml = visibleBookTags.length
+      ? visibleBookTags
           .map(
             (t) =>
               `<button type="button" class="tag-chip state-include" data-roam-detach-tag="${t.id}" data-roam-book="${book.id}" title="点击移除该标签">
                 ${formatTagChipHtml(t)} <span>×</span>
               </button>`
           )
-          .join("")
-      : '<span class="muted-text">暂未打标</span>';
+          .join("") +
+        (hiddenBookTagCount > 0
+          ? `<button type="button" class="tag-chip tag-chip-more" data-roam-toggle-tagbox="${book.id}" title="展开查看全部标签">+${hiddenBookTagCount}</button>`
+          : "")
+      : '<span class="muted-text" style="font-size:12px;">暂未打标</span>';
 
     const candidateQuickTags = [];
-    for (let i = 0; i < state.tags.length && candidateQuickTags.length < 6; i += 1) {
-      if (!attachedIds.has(state.tags[i].id)) {
-        candidateQuickTags.push(state.tags[i]);
+    if (tagsExpanded) {
+      for (let i = 0; i < state.tags.length && candidateQuickTags.length < 6; i += 1) {
+        if (!attachedIds.has(state.tags[i].id)) {
+          candidateQuickTags.push(state.tags[i]);
+        }
       }
     }
     const quickPickHtml = candidateQuickTags
@@ -1600,6 +1746,16 @@
           </button>`
       )
       .join("");
+
+    const expandedTagControlsHtml = tagsExpanded
+      ? `<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px dashed var(--ui-border);">
+          <div class="tag-capsule-wrap">${quickPickHtml || '<span class="muted-text" style="font-size:11.5px;">可在右侧输入新标签关联</span>'}</div>
+          <form class="roam-tag-inline-form" data-roam-tag-form="${book.id}">
+            <input type="text" class="input" maxlength="48" placeholder="快捷打 Tag（大小写归一）" />
+            <button type="submit" class="btn btn-sm btn-surface">+ 打标</button>
+          </form>
+        </div>`
+      : "";
 
     const previewParas = book.preview_paragraphs || [];
     const previewHtml = previewParas.length
@@ -1639,12 +1795,11 @@
         <div class="roam-tags-panel">
           <div class="roam-tags-top">
             <div class="tag-capsule-wrap">${currentTagsHtml}</div>
-            <form class="roam-tag-inline-form" data-roam-tag-form="${book.id}">
-              <input type="text" class="input" maxlength="48" placeholder="快捷打 Tag（大小写归一）" />
-              <button type="submit" class="btn btn-sm btn-surface">+ 打标</button>
-            </form>
+            <button type="button" class="btn btn-sm btn-surface" data-roam-toggle-tagbox="${book.id}">
+              ${tagsExpanded ? "收起打标 ▲" : "+ 快捷打标"}
+            </button>
           </div>
-          ${quickPickHtml ? `<div class="tag-capsule-wrap">${quickPickHtml}</div>` : ""}
+          ${expandedTagControlsHtml}
         </div>
 
         <div class="roam-preview-box">
@@ -1841,16 +1996,19 @@
     }
   }
 
-  function buildChapterBlockHtml(chData, isAppended = false) {
+  function buildChapterBlockHtml(chData, isAppended = false, isPrepended = false) {
     const bookCaption = formatReaderBookCaption();
     const totalCh = Math.max(1, chData.chapter_count || state.reader.chapters.length);
     const paragraphsHtml = (chData.paragraphs || [])
       .map((p, idx) => `<p data-ch-idx="${chData.index}" data-p-idx="${idx}">${escapeHtml(p)}</p>`)
       .join("");
 
-    const topMetaHtml = isAppended
-      ? `<span class="chapter-divider-pill">连读下一章 · 第 ${chData.index + 1} / ${totalCh} 章</span>`
-      : `<p class="chapter-book-caption">${escapeHtml(bookCaption)}</p>`;
+    let topMetaHtml = `<p class="chapter-book-caption">${escapeHtml(bookCaption)}</p>`;
+    if (isAppended) {
+      topMetaHtml = `<span class="chapter-divider-pill">连读下一章 · 第 ${chData.index + 1} / ${totalCh} 章</span>`;
+    } else if (isPrepended) {
+      topMetaHtml = `<span class="chapter-divider-pill">↑ 连读上一章 · 第 ${chData.index + 1} / ${totalCh} 章</span>`;
+    }
 
     return `
       <section class="chapter-block" data-chapter-block="${chData.index}">
@@ -1881,6 +2039,14 @@
     const prevWrap = $("scroll-prev-loader");
     if (prevWrap) {
       prevWrap.classList.toggle("hidden", state.reader.minLoadedChapter <= 0);
+    }
+    const topHintEl = $("scroll-top-stream-hint");
+    if (topHintEl && state.reader.minLoadedChapter > 0) {
+      if (state.reader.loadingPrevChapter) {
+        topHintEl.textContent = "正在自动加载上一章...";
+      } else {
+        topHintEl.textContent = `↑ 继续上滑自动连读第 ${state.reader.minLoadedChapter} / ${totalCh} 章`;
+      }
     }
     const hintEl = $("scroll-stream-hint");
     if (hintEl) {
@@ -1981,13 +2147,15 @@
     }
   }
 
-  async function prependPrevChapterInStream() {
+  async function prependPrevChapterInStream(options = {}) {
     if (!state.reader.active || !state.reader.book || state.prefs.pageMode !== "scroll") return;
     if (state.reader.loadingPrevChapter || state.reader.minLoadedChapter <= 0) return;
 
+    const nudgeUpPx = Number(options && options.nudgeUpPx) || 0;
     const prevIdx = state.reader.minLoadedChapter - 1;
     const activeBookId = state.reader.book.id;
     state.reader.loadingPrevChapter = true;
+    updateScrollStreamControls();
 
     try {
       const params = new URLSearchParams({
@@ -2002,16 +2170,49 @@
 
       const scroller = $("reader-scroll-container");
       const streamEl = $("reader-scroll-stream");
+      const firstBlockBefore = streamEl.firstElementChild;
+      const oldFirstOffset = firstBlockBefore ? firstBlockBefore.offsetTop : 0;
       const prevHeight = scroller.scrollHeight;
       const prevScrollTop = scroller.scrollTop;
 
-      streamEl.insertAdjacentHTML("afterbegin", buildChapterBlockHtml(chData, false));
+      streamEl.insertAdjacentHTML("afterbegin", buildChapterBlockHtml(chData, false, true));
       state.reader.loadedChapters.set(chData.index, chData);
       state.reader.minLoadedChapter = chData.index;
 
-      const addedHeight = scroller.scrollHeight - prevHeight;
-      scroller.scrollTop = prevScrollTop + Math.max(0, addedHeight);
+      const deltaOffset = firstBlockBefore
+        ? Math.max(0, firstBlockBefore.offsetTop - oldFirstOffset)
+        : Math.max(0, scroller.scrollHeight - prevHeight);
+      scroller.scrollTop = prevScrollTop + deltaOffset;
+
+      // Trim off-screen bottom chapters beyond MAX_STREAM_CHAPTERS to keep mobile DOM lightweight
+      while (streamEl.children.length > MAX_STREAM_CHAPTERS) {
+        const lastBlock = streamEl.lastElementChild;
+        if (!lastBlock) break;
+        if (lastBlock.offsetTop <= scroller.scrollTop + scroller.clientHeight + 360) {
+          break;
+        }
+        const removedIdx = Number(lastBlock.dataset.chapterBlock);
+        lastBlock.remove();
+        state.reader.loadedChapters.delete(removedIdx);
+        const remainingLast = streamEl.lastElementChild;
+        if (remainingLast) {
+          state.reader.maxLoadedChapter = Number(remainingLast.dataset.chapterBlock);
+        }
+      }
+
+      state.reader.lastPrependTime = Date.now();
+      state.reader.lastKnownScrollTop = scroller.scrollTop;
       syncActiveChapterFromScroll();
+      updateReaderStatusStrip();
+      syncBookmarkToggleVisualState();
+
+      if (nudgeUpPx > 0) {
+        requestAnimationFrame(() => {
+          if (!state.reader.active || state.prefs.pageMode !== "scroll") return;
+          const targetTop = Math.max(0, scroller.scrollTop - nudgeUpPx);
+          scroller.scrollTo({ top: targetTop, behavior: "smooth" });
+        });
+      }
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -2131,6 +2332,7 @@
           } else {
             scroller.scrollTop = 0;
           }
+          state.reader.lastKnownScrollTop = scroller.scrollTop;
           updateReaderStatusStrip();
           syncBookmarkToggleVisualState();
           scheduleReadingProgressSave();
@@ -2921,6 +3123,21 @@
         return;
       }
 
+      const toggleTagBoxBtn = e.target.closest("[data-roam-toggle-tagbox]");
+      if (toggleTagBoxBtn) {
+        const bid = Number(toggleTagBoxBtn.dataset.roamToggleTagbox);
+        const willExpand = !state.roamExpandedTagBooks.has(bid);
+        if (willExpand) state.roamExpandedTagBooks.add(bid);
+        else state.roamExpandedTagBooks.delete(bid);
+        refreshSingleRoamCardDom(bid);
+        if (willExpand) {
+          const cardEl = $("roam-feed").querySelector(`.roam-card[data-roam-card="${bid}"]`);
+          const inputEl = cardEl ? cardEl.querySelector(".roam-tag-inline-form input") : null;
+          if (inputEl) inputEl.focus();
+        }
+        return;
+      }
+
       const attachChip = e.target.closest("[data-roam-attach-tag]");
       if (attachChip) {
         const bid = Number(attachChip.dataset.roamBook);
@@ -3511,6 +3728,9 @@
     // Tag Manager Modal (with Tag Search, Windowed Infinite Scroll, Duplicate Sync, Merge Target Filter & Unused Cleanup)
     $("btn-open-tag-manager").addEventListener("click", () => {
       state.mergeSourceTagIds.clear();
+      state.similarTagsAnchorId = 0;
+      state.similarTags = [];
+      state.similarTagsLoading = false;
       state.tagManagerQuery = "";
       state.tagManagerSort = "popular";
       state.tagManagerLimit = TAG_MANAGER_STEP;
@@ -3521,6 +3741,7 @@
       $("input-merge-target-filter").value = "";
       if ($("input-alias-search")) $("input-alias-search").value = "";
       renderTagManagerModal();
+      renderSimilarTagsBox();
       openModal("modal-tag-manager");
       loadDuplicateTagSyncStatus();
       loadTagAliases();
@@ -3585,11 +3806,13 @@
     $("input-merge-target-filter").addEventListener("input", (e) => {
       state.mergeTargetQuery = e.target.value;
       updateTagMergeControls();
+      loadSimilarTagsForMerge();
     });
 
     $("btn-clear-merge-sources").addEventListener("click", () => {
       state.mergeSourceTagIds.clear();
       renderTagManagerModal();
+      loadSimilarTagsForMerge();
     });
 
     $("btn-select-visible-tags").addEventListener("click", () => {
@@ -3643,7 +3866,67 @@
     );
 
     $("select-merge-target").addEventListener("change", () => {
+      const targetId = Number($("select-merge-target").value) || 0;
+      if (targetId > 0 && state.mergeSourceTagIds.has(targetId)) {
+        state.mergeSourceTagIds.delete(targetId);
+        renderTagManagerModal();
+      } else {
+        updateTagMergeControls();
+      }
+      loadSimilarTagsForMerge(targetId);
+    });
+
+    $("btn-use-anchor-as-target").addEventListener("click", () => {
+      const anchorId = state.similarTagsAnchorId;
+      if (!anchorId || !state.tagById.has(anchorId)) return;
+      state.mergeSourceTagIds.delete(anchorId);
+      state.mergeTargetQuery = "";
+      $("input-merge-target-filter").value = "";
+      renderTagManagerModal();
+      $("select-merge-target").value = String(anchorId);
       updateTagMergeControls();
+      renderSimilarTagsBox();
+    });
+
+    $("btn-select-all-similar").addEventListener("click", () => {
+      const targetId = Number($("select-merge-target").value) || 0;
+      const anchorId = state.similarTagsAnchorId;
+      let added = 0;
+      (state.similarTags || []).forEach((t) => {
+        if (t.id !== targetId && t.id !== anchorId && state.tagById.has(t.id)) {
+          if (!state.mergeSourceTagIds.has(t.id)) {
+            state.mergeSourceTagIds.add(t.id);
+            added += 1;
+          }
+        }
+      });
+      renderTagManagerModal();
+      if (targetId > 0) {
+        $("select-merge-target").value = String(targetId);
+        updateTagMergeControls();
+      }
+      renderSimilarTagsBox();
+      if (added > 0) {
+        showToast(`已勾选 ${added} 个相近候选标签`);
+      }
+    });
+
+    $("tag-similar-list").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-toggle-similar-src]");
+      if (!chip) return;
+      const tid = Number(chip.dataset.toggleSimilarSrc);
+      const prevTarget = Number($("select-merge-target").value) || 0;
+      if (state.mergeSourceTagIds.has(tid)) {
+        state.mergeSourceTagIds.delete(tid);
+      } else {
+        state.mergeSourceTagIds.add(tid);
+      }
+      renderTagManagerModal();
+      if (prevTarget > 0 && prevTarget !== tid) {
+        $("select-merge-target").value = String(prevTarget);
+        updateTagMergeControls();
+      }
+      renderSimilarTagsBox();
     });
 
     $("btn-merge-tags").addEventListener("click", async () => {
@@ -3682,8 +3965,11 @@
           }
         });
         state.mergeSourceTagIds.clear();
+        state.similarTagsAnchorId = 0;
+        state.similarTags = [];
         await Promise.all([refreshAllBookshelfData(), loadTagAliases()]);
         renderTagManagerModal();
+        renderSimilarTagsBox();
         showToast(
           `已合并 ${res.merged_source_ids.length} 个标签至「${res.target_tag.name}」（覆盖 ${res.affected_books} 册，已记录映射防复原）`
         );
@@ -3728,6 +4014,12 @@
       if (cb.checked) state.mergeSourceTagIds.add(tid);
       else state.mergeSourceTagIds.delete(tid);
       updateTagMergeControls();
+      const currTarget = Number($("select-merge-target").value) || 0;
+      if (currTarget > 0) {
+        renderSimilarTagsBox();
+      } else {
+        loadSimilarTagsForMerge(cb.checked ? tid : 0);
+      }
     });
 
     document.querySelectorAll(".chip-prefix").forEach((chip) => {
@@ -3766,6 +4058,23 @@
       if (e.target.closest("[data-tag-mgr-more]")) {
         state.tagManagerLimit += TAG_MANAGER_STEP;
         renderTagManagerModal();
+        return;
+      }
+      const simBtn = e.target.closest("[data-find-similar-tag]");
+      if (simBtn) {
+        const tid = Number(simBtn.dataset.findSimilarTag);
+        if (!tid || !state.tagById.has(tid)) return;
+        state.mergeSourceTagIds.delete(tid);
+        state.mergeTargetQuery = "";
+        $("input-merge-target-filter").value = "";
+        renderTagManagerModal();
+        $("select-merge-target").value = String(tid);
+        updateTagMergeControls();
+        await loadSimilarTagsForMerge(tid);
+        const panelEl = $("tag-merge-panel");
+        if (panelEl) {
+          panelEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
         return;
       }
       const renameBtn = e.target.closest("[data-rename-tag]");
@@ -3878,20 +4187,33 @@
     $("btn-reader-back").addEventListener("click", closeReaderToBookshelf);
     $("btn-reader-back-roam").addEventListener("click", closeReaderToRoam);
     $("btn-footer-back-shelf").addEventListener("click", closeReaderToBookshelf);
-    $("btn-scroll-load-prev").addEventListener("click", prependPrevChapterInStream);
+    $("btn-scroll-load-prev").addEventListener("click", () => prependPrevChapterInStream({ nudgeUpPx: 180 }));
     $("callout-dismiss-zone").addEventListener("click", closeReaderCalloutMenu);
 
     let lastScrollTime = 0;
     let scrollTouchOrigin = null;
     let scrollTouchMoved = false;
+    let topPullAnchor = null;
+    let topPullFired = false;
 
     const scrollerEl = $("reader-scroll-container");
+    const canAutoPrependPrevChapter = () =>
+      state.reader.active &&
+      state.prefs.pageMode === "scroll" &&
+      !state.reader.menuOpen &&
+      state.reader.minLoadedChapter > 0 &&
+      !state.reader.loadingPrevChapter &&
+      Date.now() - (state.reader.lastPrependTime || 0) > 380;
+
     scrollerEl.addEventListener(
       "touchstart",
       (e) => {
         if (e.touches && e.touches.length === 1) {
-          scrollTouchOrigin = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+          const t = e.touches[0];
+          scrollTouchOrigin = { x: t.clientX, y: t.clientY };
           scrollTouchMoved = false;
+          topPullFired = false;
+          topPullAnchor = scrollerEl.scrollTop <= 24 ? { x: t.clientX, y: t.clientY } : null;
         }
       },
       { passive: true }
@@ -3901,10 +4223,40 @@
       "touchmove",
       (e) => {
         if (!scrollTouchOrigin || !e.touches || !e.touches.length) return;
-        const dx = Math.abs(e.touches[0].clientX - scrollTouchOrigin.x);
-        const dy = Math.abs(e.touches[0].clientY - scrollTouchOrigin.y);
+        const t = e.touches[0];
+        const dx = Math.abs(t.clientX - scrollTouchOrigin.x);
+        const dy = Math.abs(t.clientY - scrollTouchOrigin.y);
         if (dx > 14 || dy > 14) {
           scrollTouchMoved = true;
+        }
+        if (!topPullAnchor && scrollerEl.scrollTop <= 6) {
+          topPullAnchor = { x: t.clientX, y: t.clientY };
+        }
+        if (topPullAnchor && !topPullFired && scrollerEl.scrollTop <= 24 && canAutoPrependPrevChapter()) {
+          const pullDy = t.clientY - topPullAnchor.y;
+          const pullDx = Math.abs(t.clientX - topPullAnchor.x);
+          if (pullDy >= 42 && pullDy > pullDx * 1.15) {
+            topPullFired = true;
+            scrollTouchMoved = true;
+            prependPrevChapterInStream({ nudgeUpPx: 180 });
+          }
+        }
+      },
+      { passive: true }
+    );
+
+    const clearTopPullGesture = () => {
+      topPullAnchor = null;
+      topPullFired = false;
+    };
+    scrollerEl.addEventListener("touchend", clearTopPullGesture, { passive: true });
+    scrollerEl.addEventListener("touchcancel", clearTopPullGesture, { passive: true });
+
+    scrollerEl.addEventListener(
+      "wheel",
+      (e) => {
+        if (e.deltaY < -8 && scrollerEl.scrollTop <= 24 && canAutoPrependPrevChapter()) {
+          prependPrevChapterInStream({ nudgeUpPx: 170 });
         }
       },
       { passive: true }
@@ -3915,6 +4267,12 @@
       () => {
         lastScrollTime = Date.now();
         if (!state.reader.active || state.prefs.pageMode !== "scroll") return;
+        const currTop = scrollerEl.scrollTop;
+        const prevTop = state.reader.lastKnownScrollTop || 0;
+        state.reader.lastKnownScrollTop = currTop;
+        if (currTop < prevTop && currTop <= 140 && canAutoPrependPrevChapter()) {
+          prependPrevChapterInStream({ nudgeUpPx: currTop <= 8 ? 120 : 0 });
+        }
         syncActiveChapterFromScroll();
         updateReaderStatusStrip();
         syncBookmarkToggleVisualState();
@@ -4007,6 +4365,14 @@
       if (e.key === "Escape") {
         if (state.reader.menuOpen) {
           closeReaderCalloutMenu();
+          return;
+        }
+      }
+
+      if (state.prefs.pageMode === "scroll" && !state.reader.menuOpen) {
+        if ((e.key === "ArrowUp" || e.key === "PageUp") && scrollerEl.scrollTop <= 16 && canAutoPrependPrevChapter()) {
+          e.preventDefault();
+          prependPrevChapterInStream({ nudgeUpPx: 180 });
           return;
         }
       }
