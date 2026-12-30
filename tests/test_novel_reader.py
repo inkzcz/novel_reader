@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.5.3",
+            app_version="0.6.0",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.5.4",
+            app_version="0.6.1",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.5.4")
+            self.assertEqual(health["version"], "0.6.1")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -1034,6 +1034,87 @@ class NovelReaderTestCase(unittest.TestCase):
             t_manual,
             {t["id"] for t in self.client.get(f"/api/books/{v_ext['id']}").json()["book"]["tags"]},
         )
+
+    def test_18_tag_merge_alias_history_rescan_interception_and_chain(self) -> None:
+        # 1) Scan a TXT file whose leading line carries #硬科幻 #未来幻想
+        txt_1 = self.novels_dir / "星环漫游记.txt"
+        txt_1.write_text(
+            "标签：#硬科幻 #未来幻想\n第一章 启航\n飞船驶出木星同步轨道。\n",
+            encoding="utf-8",
+        )
+        self.client.post("/api/library/scan")
+
+        tags_by_name = {t["name"]: t for t in self.client.get("/api/tags").json()["items"]}
+        self.assertIn("硬科幻", tags_by_name)
+        self.assertIn("未来幻想", tags_by_name)
+        t_hard_id = tags_by_name["硬科幻"]["id"]
+        t_future_id = tags_by_name["未来幻想"]["id"]
+
+        # 2) Create target '题材:科幻' and merge both source tags into it
+        t_target = self.client.post("/api/tags", json={"name": "题材:科幻"}).json()["tag"]["id"]
+        merge_res = self.client.post(
+            "/api/tags/merge",
+            json={"source_tag_ids": [t_hard_id, t_future_id], "target_tag_id": t_target},
+        ).json()
+        self.assertEqual(len(merge_res["recorded_aliases"]), 2)
+
+        # Verify persisted alias history list
+        aliases_res = self.client.get("/api/tags/aliases").json()
+        self.assertEqual(aliases_res["total"], 2)
+        alias_by_name = {a["alias_name"]: a for a in aliases_res["items"]}
+        self.assertEqual(alias_by_name["硬科幻"]["target_tag_id"], t_target)
+        self.assertEqual(alias_by_name["未来幻想"]["target_tag_id"], t_target)
+        self.assertEqual(alias_by_name["硬科幻"]["origin"], "merge")
+        self.assertEqual(alias_by_name["硬科幻"]["affected_books"], 1)
+
+        # 3) Force rescan AND add a new TXT carrying merged #硬科幻 + new #太空歌剧:
+        #    old merged tags MUST NOT be recreated; new book MUST receive '题材:科幻' + '太空歌剧'
+        txt_2 = self.novels_dir / "星舰远征志.txt"
+        txt_2.write_text(
+            "标签：#硬科幻 #太空歌剧\n第一章 跃迁\n星舰舰队完成第一次跨星系跃迁。\n",
+            encoding="utf-8",
+        )
+        rescan = self.client.post("/api/library/scan", params={"force": "true"}).json()["scan"]
+        self.assertGreaterEqual(rescan["alias_redirected_count"], 2)
+
+        after_tags = {t["name"] for t in self.client.get("/api/tags").json()["items"]}
+        self.assertIn("题材:科幻", after_tags)
+        self.assertIn("太空歌剧", after_tags)
+        self.assertNotIn("硬科幻", after_tags)
+        self.assertNotIn("未来幻想", after_tags)
+
+        books_by_title = {b["title"]: b for b in self.client.get("/api/books").json()["items"]}
+        b2_tag_names = {t["name"] for t in books_by_title["星舰远征志"]["tags"]}
+        self.assertEqual(b2_tag_names, {"题材:科幻", "太空歌剧"})
+
+        # 4) Manual tag creation & search/filter using old alias name transparently redirect to target
+        redir_create = self.client.post("/api/tags", json={"name": "硬科幻"}).json()
+        self.assertEqual(redir_create["tag"]["id"], t_target)
+        self.assertEqual(redir_create["redirected_from"], "硬科幻")
+
+        filter_by_alias = self.client.get("/api/books", params={"include_tag_names": "硬科幻"}).json()
+        self.assertEqual({b["title"] for b in filter_by_alias["items"]}, {"星环漫游记", "星舰远征志"})
+
+        # 5) Chained merge: merge '题材:科幻' -> '题材:星际科幻' flattens existing aliases directly to new target
+        t_final = self.client.post("/api/tags", json={"name": "题材:星际科幻"}).json()["tag"]["id"]
+        self.client.post(
+            "/api/tags/merge",
+            json={"source_tag_ids": [t_target], "target_tag_id": t_final},
+        )
+        chained_aliases = {a["alias_name"]: a for a in self.client.get("/api/tags/aliases").json()["items"]}
+        self.assertEqual(chained_aliases["硬科幻"]["target_tag_id"], t_final)
+        self.assertEqual(chained_aliases["未来幻想"]["target_tag_id"], t_final)
+        self.assertEqual(chained_aliases["题材:科幻"]["target_tag_id"], t_final)
+
+        # 6) Removing a single alias rule allows that name to be recreated independently again
+        future_alias_id = chained_aliases["未来幻想"]["id"]
+        del_alias = self.client.delete(f"/api/tags/aliases/{future_alias_id}").json()
+        self.assertTrue(del_alias["deleted"])
+
+        recreated = self.client.post("/api/tags", json={"name": "未来幻想"}).json()
+        self.assertIsNone(recreated["redirected_from"])
+        self.assertNotEqual(recreated["tag"]["id"], t_final)
+        self.assertEqual(recreated["tag"]["name"], "未来幻想")
 
 
 if __name__ == "__main__":

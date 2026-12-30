@@ -12,7 +12,7 @@ from typing import Any, Iterator
 from app.converter import normalize_search_text
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 VALID_READING_STATUSES = {"unread", "reading", "finished", "dropped"}
 _SPACE_RE = re.compile(r"\s+")
 
@@ -183,6 +183,19 @@ class Database:
                     value TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS tag_aliases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alias_name TEXT NOT NULL,
+                    alias_norm TEXT NOT NULL UNIQUE,
+                    target_tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                    origin TEXT NOT NULL DEFAULT 'merge',
+                    affected_books INTEGER NOT NULL DEFAULT 0,
+                    migrated_links INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tag_aliases_target ON tag_aliases(target_tag_id);
                 """
             )
 

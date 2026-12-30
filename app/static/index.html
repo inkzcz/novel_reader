@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.5.3</span>
+              <span id="app-version-badge" class="version-badge">v0.6.0</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -695,6 +695,26 @@
 
         <div id="tag-manager-summary" class="muted-text tag-manager-summary"></div>
         <div id="tag-manager-list" class="tag-manager-list"></div>
+
+        <details id="tag-aliases-section" class="tag-aliases-section">
+          <summary class="tag-aliases-summary">
+            <span><strong>合并记录 / 别名映射</strong> <small id="tag-aliases-count" class="tag-total-badge">(0)</small></span>
+            <span class="muted-text">防重新扫描或强制重扫复原旧标签</span>
+          </summary>
+          <div class="tag-aliases-body">
+            <p class="muted-text" style="margin:0;">
+              每次合并后自动保留「源标签 → 目标标签」映射规则。后续扫描遇到 TXT 开头旧 <code>#标签</code> 或手动输入旧名时，将自动重定向到目标标签，不会重新创建旧标签覆盖结果。
+            </p>
+            <input
+              id="input-alias-search"
+              type="search"
+              class="input input-sm"
+              placeholder="搜索合并记录（源标签或目标标签名）..."
+              autocomplete="off"
+            />
+            <div id="tag-aliases-list" class="tag-aliases-list"></div>
+          </div>
+        </details>
       </div>
     </div>
   </div>
