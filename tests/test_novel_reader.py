@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.6.0",
+            app_version="0.6.1",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.6.1",
+            app_version="0.6.2",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.6.1")
+            self.assertEqual(health["version"], "0.6.2")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -1115,6 +1115,80 @@ class NovelReaderTestCase(unittest.TestCase):
         self.assertIsNone(recreated["redirected_from"])
         self.assertNotEqual(recreated["tag"]["id"], t_final)
         self.assertEqual(recreated["tag"]["name"], "未来幻想")
+
+    def test_19_similar_tag_recommendations_and_expanded_roam_preview(self) -> None:
+        books = {b["title"]: b["id"] for b in self.client.get("/api/books").json()["items"]}
+        b_voyage = books["远航纪事"]
+        b_space = books["星际观测档案"]
+        b_glacier = books["冰川考察手记"]
+
+        t_cat_scifi = self.client.post("/api/tags", json={"name": "题材:科幻"}).json()["tag"]["id"]
+        t_plain_scifi = self.client.post("/api/tags", json={"name": "科幻"}).json()["tag"]["id"]
+        t_hard_scifi = self.client.post("/api/tags", json={"name": "硬科幻"}).json()["tag"]["id"]
+        t_novel_scifi = self.client.post("/api/tags", json={"name": "科幻小说"}).json()["tag"]["id"]
+        t_en_scifi = self.client.post("/api/tags", json={"name": "SciFi"}).json()["tag"]["id"]
+        t_cooccur = self.client.post("/api/tags", json={"name": "深空纪实"}).json()["tag"]["id"]
+        t_alt_hist = self.client.post("/api/tags", json={"name": "架空历史"}).json()["tag"]["id"]
+        t_hist_alt = self.client.post("/api/tags", json={"name": "历史架空"}).json()["tag"]["id"]
+        t_mystery_novel = self.client.post("/api/tags", json={"name": "推理小说"}).json()["tag"]["id"]
+        t_cooking = self.client.post("/api/tags", json={"name": "美食烹饪"}).json()["tag"]["id"]
+
+        # Co-occurring tags across 3 shared books
+        for bid in (b_voyage, b_space, b_glacier):
+            self.client.post(f"/api/books/{bid}/tags", json={"tag_id": t_cat_scifi})
+            self.client.post(f"/api/books/{bid}/tags", json={"tag_id": t_cooccur})
+
+        # 1) Similarity recommendations for '题材:科幻'
+        sim_res = self.client.get(
+            f"/api/tags/{t_cat_scifi}/similar",
+            params={"simplified": "true", "limit": 20},
+        )
+        self.assertEqual(sim_res.status_code, 200)
+        sim_data = sim_res.json()
+        self.assertEqual(sim_data["target_tag"]["id"], t_cat_scifi)
+
+        rec_by_id = {item["id"]: item for item in sim_data["items"]}
+        self.assertIn(t_plain_scifi, rec_by_id)
+        self.assertIn(t_hard_scifi, rec_by_id)
+        self.assertIn(t_novel_scifi, rec_by_id)
+        self.assertIn(t_en_scifi, rec_by_id)
+        self.assertIn(t_cooccur, rec_by_id)
+        self.assertGreaterEqual(rec_by_id[t_plain_scifi]["similarity_score"], 0.9)
+        self.assertTrue(bool(rec_by_id[t_en_scifi]["similarity_reason"]))
+
+        # Unrelated tags (including '推理小说' which only shares generic suffix '小说') must NOT appear
+        self.assertNotIn(t_mystery_novel, rec_by_id)
+        self.assertNotIn(t_cooking, rec_by_id)
+
+        sim_novel = self.client.get(f"/api/tags/{t_novel_scifi}/similar").json()
+        sim_novel_ids = {item["id"] for item in sim_novel["items"]}
+        self.assertIn(t_plain_scifi, sim_novel_ids)
+        self.assertNotIn(t_mystery_novel, sim_novel_ids)
+
+        # 2) Inverted character order similarity ('架空历史' <-> '历史架空')
+        sim_inv = self.client.get(f"/api/tags/{t_alt_hist}/similar").json()
+        sim_inv_by_id = {item["id"]: item for item in sim_inv["items"]}
+        self.assertIn(t_hist_alt, sim_inv_by_id)
+        self.assertGreaterEqual(sim_inv_by_id[t_hist_alt]["similarity_score"], 0.85)
+
+        # Missing tag returns 404
+        self.assertEqual(self.client.get("/api/tags/999999/similar").status_code, 404)
+
+        # 3) Expanded Random Roam default preview (~1,800 chars instead of 480 chars)
+        roam_default = self.client.get(
+            "/api/books/roam",
+            params={"q": "冰川考察手记", "limit": 1},
+        ).json()
+        self.assertEqual(len(roam_default["items"]), 1)
+        preview_text = roam_default["items"][0]["preview_text"]
+        self.assertGreater(len(preview_text), 1200)
+        self.assertGreater(len(roam_default["items"][0]["preview_paragraphs"]), 10)
+
+        roam_extended = self.client.get(
+            "/api/books/roam",
+            params={"q": "冰川考察手记", "limit": 1, "preview_chars": 3200},
+        ).json()
+        self.assertGreater(len(roam_extended["items"][0]["preview_text"]), 2400)
 
 
 if __name__ == "__main__":

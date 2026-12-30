@@ -554,8 +554,8 @@ class BookParserService:
             cleared = max(cleared, cur.rowcount)
         return cleared
 
-    def read_book_preview(self, book_id: int, rel_path: str, max_chars: int = 480) -> dict[str, Any]:
-        """Read a fast ~300-600 character opening preview without indexing or loading the entire file."""
+    def read_book_preview(self, book_id: int, rel_path: str, max_chars: int = 1800) -> dict[str, Any]:
+        """Read a fast ~1500-2000 character opening preview without indexing or loading the entire file."""
         try:
             file_path = self.resolve_book_path(rel_path)
             if not file_path.exists():
@@ -571,11 +571,12 @@ class BookParserService:
         paragraphs: list[str] = []
         collected = 0
         char_estimate = max(1, st.st_size // 3)
+        head_byte_budget = max(24576, min(65536, max_chars * 8))
 
         if ext == ".txt":
             try:
                 with file_path.open("rb") as f:
-                    head = f.read(min(16384, st.st_size))
+                    head = f.read(min(head_byte_budget, st.st_size))
                 decoded, enc = _decode_head_bytes(head, is_eof=(len(head) == st.st_size))
                 char_estimate = max(1, st.st_size // (2 if enc.startswith(("gb", "utf-16")) else 3))
                 for idx, raw_line in enumerate(decoded.splitlines()):
@@ -597,7 +598,7 @@ class BookParserService:
                     csize = cached_txt.stat().st_size
                     char_estimate = max(1, csize // 3)
                     with cached_txt.open("rb") as f:
-                        raw_slice = f.read(min(12288, csize))
+                        raw_slice = f.read(min(head_byte_budget, csize))
                     for raw_line in raw_slice.decode("utf-8", errors="ignore").splitlines():
                         cleaned = clean_forum_line(raw_line, enable_filter=self.filter_forum_lines)
                         if not cleaned:

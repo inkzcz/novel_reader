@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.6.0</span>
+              <span id="app-version-badge" class="version-badge">v0.6.1</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -285,7 +285,8 @@
     <div id="reader-scroll-container" class="reader-scroll-container">
       <article class="reader-article" id="reader-scroll-article">
         <div id="scroll-prev-loader" class="scroll-prev-loader hidden">
-          <button type="button" id="btn-scroll-load-prev" class="reader-inline-btn">↑ 加载上一章</button>
+          <div id="scroll-top-stream-hint" class="scroll-stream-hint">↑ 继续上滑自动连读上一章</div>
+          <button type="button" id="btn-scroll-load-prev" class="reader-inline-btn reader-inline-btn-sm">↑ 立即加载上一章</button>
         </div>
         <div id="reader-scroll-stream" class="reader-scroll-stream"></div>
         <div id="scroll-bottom-sentinel" class="scroll-bottom-sentinel">
@@ -672,6 +673,16 @@
             </select>
             <button type="button" id="btn-clear-merge-sources" class="btn btn-sm btn-surface hidden">取消勾选</button>
             <button type="button" id="btn-merge-tags" class="btn btn-sm btn-primary" disabled>执行合并</button>
+          </div>
+          <div id="tag-similar-box" class="tag-similar-box hidden">
+            <div class="tag-similar-header">
+              <span id="tag-similar-title" class="tag-similar-title">相近标签推荐：</span>
+              <div class="tag-similar-actions">
+                <button type="button" id="btn-use-anchor-as-target" class="btn-link hidden">设为保留目标</button>
+                <button type="button" id="btn-select-all-similar" class="btn-link">全选推荐项</button>
+              </div>
+            </div>
+            <div id="tag-similar-list" class="tag-capsule-wrap"></div>
           </div>
         </div>
 

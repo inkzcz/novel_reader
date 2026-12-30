@@ -357,6 +357,18 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @application.get("/api/tags/{tag_id}/similar")
+    def get_similar_tags(
+        tag_id: int,
+        limit: int = Query(default=24, ge=1, le=80),
+        simplified: bool = Query(default=False),
+        mode: str = Query(default=settings.opencc_mode),
+    ) -> dict[str, Any]:
+        res = repo.find_similar_tags(tag_id, limit=limit, simplified=simplified, opencc_mode=mode)
+        if res is None:
+            raise HTTPException(status_code=404, detail="Tag 不存在。")
+        return res
+
     @application.patch("/api/tags/{tag_id}")
     def update_tag(tag_id: int, req: TagUpdateRequest) -> dict[str, Any]:
         try:
@@ -439,7 +451,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         exclude_tag_names: str = Query(default=""),
         exclude_ids: str = Query(default=""),
         limit: int = Query(default=6, ge=1, le=20),
-        preview_chars: int = Query(default=480, ge=120, le=1200),
+        preview_chars: int = Query(default=1800, ge=120, le=4000),
         simplified: bool = Query(default=False),
         mode: str = Query(default=settings.opencc_mode),
     ) -> dict[str, Any]:
