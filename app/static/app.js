@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.6.1 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.6.2 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
@@ -459,6 +459,7 @@
       dismissBtn.classList.remove("hidden");
       const modeText = r.mode === "force" ? "强制重扫完成" : "增量扫描完成";
       const extraParts = [];
+      if (r.auto_author_books > 0) extraParts.push(`路径识别作者 ${r.auto_author_books} 册`);
       if (r.auto_tagged_books > 0) extraParts.push(`自动提取标签 ${r.auto_tagged_books} 册`);
       if (r.alias_redirected_count > 0) extraParts.push(`命中合并映射 ${r.alias_redirected_count} 次`);
       if (r.synced_duplicate_books > 0) extraParts.push(`重名同步标签 ${r.synced_duplicate_books} 册`);
@@ -750,7 +751,11 @@
         const orgText = book.organized ? "✓ 已整理" : "待整理";
 
         const folderHint = book.folder_rel ? `<span title="所在子目录">${escapeHtml(book.folder_rel)}</span> · ` : "";
-        const authorPart = book.display_author ? `<span>${escapeHtml(book.display_author)}</span> · ` : "";
+        const authorPart = book.display_author
+          ? `<button type="button" class="book-author-link" data-quick-filter-author="${escapeHtml(
+              book.display_author
+            )}" title="点击筛选该作者的全部作品">${escapeHtml(book.display_author)}</button> · `
+          : "";
         const chapPart = book.chapter_count > 0 ? ` · ${book.chapter_count} 章` : "";
         const bmPart = book.bookmark_count > 0 ? ` · 书签 ${book.bookmark_count}` : "";
         const ratingPart = book.rating > 0 ? ` · ${"★".repeat(book.rating)}` : "";
@@ -3425,6 +3430,19 @@
         renderTagFilterBar();
         state.page = 1;
         loadBooks();
+        return;
+      }
+
+      const authorBtn = e.target.closest("[data-quick-filter-author]");
+      if (authorBtn) {
+        const authorKw = (authorBtn.dataset.quickFilterAuthor || "").trim();
+        if (!authorKw) return;
+        $("search-input").value = authorKw;
+        $("btn-clear-search").classList.remove("hidden");
+        state.filters.q = authorKw;
+        state.page = 1;
+        loadBooks();
+        showToast(`已筛选作者「${authorKw}」`);
       }
     });
 

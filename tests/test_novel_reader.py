@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.6.1",
+            app_version="0.6.2",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.6.2",
+            app_version="0.6.3",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.6.2")
+            self.assertEqual(health["version"], "0.6.3")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -1189,6 +1189,95 @@ class NovelReaderTestCase(unittest.TestCase):
             params={"q": "冰川考察手记", "limit": 1, "preview_chars": 3200},
         ).json()
         self.assertGreater(len(roam_extended["items"][0]["preview_text"]), 2400)
+
+    def test_20_pixiv_p_station_folder_author_extraction_and_upgrade_backfill(self) -> None:
+        # 1) Standard P站/<作者>/小说.txt
+        p1 = self.novels_dir / "P站" / "白川凛" / "星海灯塔.txt"
+        p1.parent.mkdir(parents=True, exist_ok=True)
+        p1.write_text("第一章 灯塔微光\n海雾散去后，灯塔照亮了归航航道。\n", encoding="utf-8")
+
+        # 2) Nested path + P站小说 + downloader UID "(19283746)" + leading numeric work ID "[98765432]"
+        p2 = self.novels_dir / "分类归档" / "P站小说" / "夏目青 (19283746)" / "[98765432] 群星回响.txt"
+        p2.parent.mkdir(parents=True, exist_ok=True)
+        p2.write_text("第一章 信号\n深空天线捕捉到规律脉冲。\n", encoding="utf-8")
+
+        # 3) PIXIV + organizational bucket "已整理" + leading UID "12345678_" + series subfolder + "【番外】" title
+        p3 = self.novels_dir / "PIXIV" / "已整理" / "12345678_苍井遥" / "长篇系列" / "【番外】深空来信.txt"
+        p3.parent.mkdir(parents=True, exist_ok=True)
+        p3.write_text("番外 来信\n跨越光年的书信终于送达。\n", encoding="utf-8")
+
+        # 4) Inline "[P站] 作者名" single folder
+        p4 = self.novels_dir / "[P站] 朝雾奈奈" / "海风手记.txt"
+        p4.parent.mkdir(parents=True, exist_ok=True)
+        p4.write_text("第一章 海风\n记录海岛气象站的日常观测。\n", encoding="utf-8")
+
+        # 5) False-positive guards: loose file directly in P站/, generic bucket P站/未分类/, and "vip站点/"
+        p_loose = self.novels_dir / "P站" / "散落单篇.txt"
+        p_loose.write_text("第一章 散篇\n没有作者子文件夹的单篇文档。\n", encoding="utf-8")
+
+        p_bucket = self.novels_dir / "P站" / "未分类" / "无名手记.txt"
+        p_bucket.parent.mkdir(parents=True, exist_ok=True)
+        p_bucket.write_text("第一章 手记\n暂放在未分类目录中的手记。\n", encoding="utf-8")
+
+        p_non_pixiv = self.novels_dir / "vip站点备份" / "测试目录" / "普通笔记.txt"
+        p_non_pixiv.parent.mkdir(parents=True, exist_ok=True)
+        p_non_pixiv.write_text("第一章 笔记\n普通目录不应被误判为P站作者。\n", encoding="utf-8")
+
+        scan_res = self.client.post("/api/library/scan").json()["scan"]
+        self.assertEqual(scan_res["added"], 7)
+        self.assertEqual(scan_res["auto_author_books"], 4)
+
+        by_title = {b["title"]: b for b in self.client.get("/api/books", params={"page_size": 50}).json()["items"]}
+        self.assertEqual(by_title["星海灯塔"]["author"], "白川凛")
+        self.assertEqual(by_title["群星回响"]["author"], "夏目青")
+        self.assertEqual(by_title["【番外】深空来信"]["author"], "苍井遥")
+        self.assertEqual(by_title["海风手记"]["author"], "朝雾奈奈")
+
+        self.assertEqual(by_title["散落单篇"]["author"], "")
+        self.assertEqual(by_title["无名手记"]["author"], "")
+        self.assertEqual(by_title["普通笔记"]["author"], "")
+
+        # Extracted Pixiv authors appear in /api/authors and work with keyword search
+        author_names = {a["name"] for a in self.client.get("/api/authors").json()["items"]}
+        self.assertTrue({"白川凛", "夏目青", "苍井遥", "朝雾奈奈"}.issubset(author_names))
+
+        search_by_pixiv_author = self.client.get("/api/books", params={"q": "苍井遥"}).json()
+        self.assertEqual([b["title"] for b in search_by_pixiv_author["items"]], ["【番外】深空来信"])
+
+        # 6) Manual user author edit (author_custom = 1) is preserved across incremental & force scans
+        p1_id = by_title["星海灯塔"]["id"]
+        self.client.patch(f"/api/books/{p1_id}", json={"author": "白川凛（手校笔名）"})
+        self.client.post("/api/library/scan")
+        self.client.post("/api/library/scan", params={"force": "true"})
+        p1_after = self.client.get(f"/api/books/{p1_id}").json()["book"]
+        self.assertEqual(p1_after["author"], "白川凛（手校笔名）")
+
+        # 7) Simulate upgrading a pre-v0.6.2 SQLite DB (user_version = 6) where P站 books had empty/numeric author
+        from app.db import Database
+
+        p_legacy = self.novels_dir / "书库" / "P站合集" / "桐生院" / "[55667788] 旧版入库作品.txt"
+        p_legacy.parent.mkdir(parents=True, exist_ok=True)
+        p_legacy.write_text("第一章 旧档\n升级前已入库但未识别目录作者的文档。\n", encoding="utf-8")
+        self.client.post("/api/library/scan")
+
+        # Reset the row to simulate legacy schema v6 state (author='55667788', author_custom=0, user_version=6)
+        db = Database(self.settings.db_path)
+        with db.session() as conn:
+            conn.execute(
+                """
+                UPDATE books
+                SET author = '55667788', author_norm = '55667788', author_custom = 0
+                WHERE rel_path = '书库/P站合集/桐生院/[55667788] 旧版入库作品.txt'
+                """
+            )
+            conn.execute("PRAGMA user_version = 6;")
+
+        # Running init_schema() on startup immediately backfills '桐生院' without needing a rescan
+        db.init_schema()
+        legacy_books = self.client.get("/api/books", params={"q": "桐生院"}).json()["items"]
+        self.assertEqual(len(legacy_books), 1)
+        self.assertEqual(legacy_books[0]["title"], "旧版入库作品")
+        self.assertEqual(legacy_books[0]["author"], "桐生院")
 
 
 if __name__ == "__main__":
