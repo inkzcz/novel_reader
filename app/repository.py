@@ -54,6 +54,7 @@ class BookRepository:
             "doc_count": 0,
             "favorites": 0,
             "untagged": 0,
+            "unauthored": 0,
         }
 
     def get_library_stats(self) -> dict[str, Any]:
@@ -73,6 +74,7 @@ class BookRepository:
                     SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND ext = '.docx' THEN 1 ELSE 0 END) AS docx_count,
                     SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND ext = '.doc' THEN 1 ELSE 0 END) AS doc_count,
                     SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND tag_count = 0 THEN 1 ELSE 0 END) AS untagged,
+                    SUM(CASE WHEN is_missing = 0 AND is_excluded = 0 AND file_size > 0 AND author_norm = '' THEN 1 ELSE 0 END) AS unauthored,
                     SUM(CASE WHEN is_missing = 1 AND is_excluded = 0 AND file_size > 0 THEN 1 ELSE 0 END) AS missing,
                     SUM(CASE WHEN is_excluded = 1 THEN 1 ELSE 0 END) AS excluded,
                     SUM(CASE WHEN file_size <= 0 THEN 1 ELSE 0 END) AS empty_count
@@ -102,6 +104,7 @@ class BookRepository:
             "excluded": int(row["excluded"] or 0),
             "empty_count": int(row["empty_count"] or 0),
             "untagged": int(row["untagged"] or 0),
+            "unauthored": int(row["unauthored"] or 0),
             "tag_count": int(tag_row["cnt"] or 0),
             "tag_alias_count": int(tag_alias_row["cnt"] or 0),
             "exclude_rule_count": int(excl_rule_row["cnt"] or 0),
@@ -405,10 +408,10 @@ class BookRepository:
         *,
         simplified: bool = False,
         opencc_mode: str = "tw2sp",
-        limit: int = 200,
+        limit: int = 0,
     ) -> list[dict[str, Any]]:
-        """Return distinct existing non-empty authors across active books for quick selection."""
-        safe_limit = max(1, min(500, int(limit)))
+        """Return distinct existing non-empty authors across active books for quick selection and filtering."""
+        safe_limit = 5000 if (limit is None or int(limit) <= 0) else max(1, min(5000, int(limit)))
         q_stripped = q.strip()
         params: list[Any] = []
         extra_where = ""
@@ -1404,7 +1407,10 @@ class BookRepository:
         ext: str = "all",
         favorite: bool = False,
         untagged: bool = False,
+        unauthored: bool = False,
         min_rating: int = 0,
+        include_authors: list[str] | None = None,
+        exclude_authors: list[str] | None = None,
         include_tag_ids: list[int] | None = None,
         exclude_tag_ids: list[int] | None = None,
         include_tag_names: list[str] | None = None,
@@ -1448,9 +1454,42 @@ class BookRepository:
         if untagged:
             conditions.append("b.tag_count = 0")
 
+        if unauthored:
+            conditions.append("b.author_norm = ''")
+
         if min_rating > 0:
             conditions.append("b.rating >= ?")
             params.append(min_rating)
+
+        clean_inc_authors = sorted(
+            {normalize_search_text(a) for a in (include_authors or []) if normalize_search_text(a)}
+        )
+        clean_exc_authors = sorted(
+            {normalize_search_text(a) for a in (exclude_authors or []) if normalize_search_text(a)}
+        )
+
+        if unauthored and clean_inc_authors:
+            return "", [], True
+
+        if clean_inc_authors:
+            eff_inc_authors = [a for a in clean_inc_authors if a not in set(clean_exc_authors)]
+            if not eff_inc_authors:
+                return "", [], True
+            if len(eff_inc_authors) == 1:
+                conditions.append("b.author_norm = ?")
+                params.append(eff_inc_authors[0])
+            else:
+                auth_ph = ",".join("?" for _ in eff_inc_authors)
+                conditions.append(f"b.author_norm IN ({auth_ph})")
+                params.extend(eff_inc_authors)
+        elif clean_exc_authors:
+            if len(clean_exc_authors) == 1:
+                conditions.append("b.author_norm != ?")
+                params.append(clean_exc_authors[0])
+            else:
+                auth_ex_ph = ",".join("?" for _ in clean_exc_authors)
+                conditions.append(f"b.author_norm NOT IN ({auth_ex_ph})")
+                params.extend(clean_exc_authors)
 
         q_stripped = q.strip()
         if q_stripped:
@@ -1537,7 +1576,10 @@ class BookRepository:
         ext: str = "all",
         favorite: bool = False,
         untagged: bool = False,
+        unauthored: bool = False,
         min_rating: int = 0,
+        include_authors: list[str] | None = None,
+        exclude_authors: list[str] | None = None,
         include_tag_ids: list[int] | None = None,
         exclude_tag_ids: list[int] | None = None,
         include_tag_names: list[str] | None = None,
@@ -1562,7 +1604,10 @@ class BookRepository:
                 ext=ext,
                 favorite=favorite,
                 untagged=untagged,
+                unauthored=unauthored,
                 min_rating=min_rating,
+                include_authors=include_authors,
+                exclude_authors=exclude_authors,
                 include_tag_ids=include_tag_ids,
                 exclude_tag_ids=exclude_tag_ids,
                 include_tag_names=include_tag_names,
@@ -1580,6 +1625,7 @@ class BookRepository:
                     "items": [],
                     "facets": self._empty_facets(),
                     "tag_counts": {},
+                    "author_counts": {},
                 }
 
             facet_row = conn.execute(
@@ -1596,7 +1642,8 @@ class BookRepository:
                     COALESCE(SUM(CASE WHEN b.ext = '.docx' THEN 1 ELSE 0 END), 0) AS docx_count,
                     COALESCE(SUM(CASE WHEN b.ext = '.doc' THEN 1 ELSE 0 END), 0) AS doc_count,
                     COALESCE(SUM(CASE WHEN b.is_favorite = 1 THEN 1 ELSE 0 END), 0) AS favorites,
-                    COALESCE(SUM(CASE WHEN b.tag_count = 0 THEN 1 ELSE 0 END), 0) AS untagged
+                    COALESCE(SUM(CASE WHEN b.tag_count = 0 THEN 1 ELSE 0 END), 0) AS untagged,
+                    COALESCE(SUM(CASE WHEN b.author_norm = '' THEN 1 ELSE 0 END), 0) AS unauthored
                 FROM books b
                 {where_sql}
                 """,
@@ -1617,6 +1664,7 @@ class BookRepository:
                 "doc_count": int(facet_row["doc_count"] or 0),
                 "favorites": int(facet_row["favorites"] or 0),
                 "untagged": int(facet_row["untagged"] or 0),
+                "unauthored": int(facet_row["unauthored"] or 0),
             }
 
             has_narrowing_filter = bool(
@@ -1626,7 +1674,10 @@ class BookRepository:
                 or (ext.strip().lower() not in {"", "all"})
                 or favorite
                 or untagged
+                or unauthored
                 or min_rating > 0
+                or include_authors
+                or exclude_authors
                 or include_tag_ids
                 or exclude_tag_ids
                 or include_tag_names
@@ -1662,6 +1713,50 @@ class BookRepository:
                         params,
                     ).fetchall()
                     tag_counts = {int(r["tag_id"]): int(r["cnt"]) for r in tag_count_rows}
+
+            # Disjunctive dynamic author counts (ignores include_authors so sibling OR choices remain visible)
+            author_counts: dict[str, int] = {}
+            if not unauthored:
+                if include_authors:
+                    auth_where_sql, auth_params, auth_imp = self._build_book_filter_sql(
+                        conn,
+                        q=q,
+                        organized=organized,
+                        reading_status=reading_status,
+                        ext=ext,
+                        favorite=favorite,
+                        untagged=untagged,
+                        unauthored=False,
+                        min_rating=min_rating,
+                        include_authors=None,
+                        exclude_authors=exclude_authors,
+                        include_tag_ids=include_tag_ids,
+                        exclude_tag_ids=exclude_tag_ids,
+                        include_tag_names=include_tag_names,
+                        exclude_tag_names=exclude_tag_names,
+                        include_missing=include_missing,
+                        include_excluded=include_excluded,
+                        include_empty=False,
+                    )
+                else:
+                    auth_where_sql, auth_params, auth_imp = where_sql, params, False
+
+                if not auth_imp and (total > 0 or include_authors):
+                    auth_nonempty_clause = (
+                        f"{auth_where_sql} AND b.author_norm != ''"
+                        if auth_where_sql
+                        else "WHERE b.author_norm != ''"
+                    )
+                    auth_rows = conn.execute(
+                        f"""
+                        SELECT b.author_norm AS norm_key, COUNT(*) AS cnt
+                        FROM books b
+                        {auth_nonempty_clause}
+                        GROUP BY b.author_norm
+                        """,
+                        auth_params,
+                    ).fetchall()
+                    author_counts = {str(r["norm_key"]): int(r["cnt"]) for r in auth_rows}
 
             sort_map = {
                 "recent_read": "CASE WHEN b.last_read_at IS NULL THEN 1 ELSE 0 END ASC, b.last_read_at DESC, b.updated_at DESC, b.id DESC",
@@ -1712,6 +1807,7 @@ class BookRepository:
             "items": items,
             "facets": facets,
             "tag_counts": tag_counts,
+            "author_counts": author_counts,
         }
 
     def roam_books(
@@ -1723,7 +1819,10 @@ class BookRepository:
         ext: str = "all",
         favorite: bool = False,
         untagged: bool = False,
+        unauthored: bool = False,
         min_rating: int = 0,
+        include_authors: list[str] | None = None,
+        exclude_authors: list[str] | None = None,
         include_tag_ids: list[int] | None = None,
         exclude_tag_ids: list[int] | None = None,
         include_tag_names: list[str] | None = None,
@@ -1746,7 +1845,10 @@ class BookRepository:
                 ext=ext,
                 favorite=favorite,
                 untagged=untagged,
+                unauthored=unauthored,
                 min_rating=min_rating,
+                include_authors=include_authors,
+                exclude_authors=exclude_authors,
                 include_tag_ids=include_tag_ids,
                 exclude_tag_ids=exclude_tag_ids,
                 include_tag_names=include_tag_names,
@@ -1912,6 +2014,7 @@ class BookRepository:
             "title": title,
             "display_title": to_simplified(title, opencc_mode) if simplified else title,
             "author": author,
+            "author_norm": d.get("author_norm") or normalize_search_text(author),
             "display_author": to_simplified(author, opencc_mode) if simplified else author,
             "file_size": int(d["file_size"]),
             "chapter_count": int(d["chapter_count"]),
