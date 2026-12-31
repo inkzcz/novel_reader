@@ -748,7 +748,7 @@ class BookRepository:
         """Union tags (and fill empty authors) across books sharing a base title (e.g. 'A' & 'A_后缀')."""
         rows = conn.execute(
             """
-            SELECT id, title, filename, author, author_norm, tag_count, is_missing
+            SELECT id, title, filename, author, author_custom, author_norm, tag_count, is_missing
             FROM books
             WHERE is_excluded = 0
               AND (file_size > 0 OR (is_missing = 1 AND ? = 1))
@@ -840,7 +840,10 @@ class BookRepository:
                 curr_tids = tags_by_book.get(bid, set())
                 missing_tids = sorted(union_tids - curr_tids)
                 needs_author = bool(
-                    sync_missing_author and donor_author and not str(act.get("author") or "").strip()
+                    sync_missing_author
+                    and donor_author
+                    and not int(act.get("author_custom") or 0)
+                    and not str(act.get("author") or "").strip()
                 )
 
                 if missing_tids or needs_author:

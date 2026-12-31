@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.6.1 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
+   novel_reader v0.6.2 Modern Slate-Indigo UI + Roam Feed + Eye-Care Reader
    Zero External CDN
    ========================================================= */
 
@@ -779,6 +779,20 @@ body {
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
+}
+
+.book-author-link {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--ui-accent);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.book-author-link:hover {
+  text-decoration: underline;
 }
 
 .ext-badge {

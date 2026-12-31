@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from app.converter import normalize_search_text
+from app.pixiv_metadata import iter_pixiv_backfill_updates
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 VALID_READING_STATUSES = {"unread", "reading", "finished", "dropped"}
 _SPACE_RE = re.compile(r"\s+")
 
@@ -253,8 +254,35 @@ class Database:
                     """
                 )
 
+            if current_ver < 7:
+                self._backfill_pixiv_authors(conn)
+
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_unique_norm ON tags(name_norm);")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+
+    @staticmethod
+    def _backfill_pixiv_authors(conn: sqlite3.Connection) -> None:
+        """Populate missing or misparsed authors for existing P站 / Pixiv books without touching manual edits."""
+        cand_rows = conn.execute(
+            """
+            SELECT id, rel_path, filename, title, title_custom, author, author_custom
+            FROM books
+            WHERE author_custom = 0
+              AND (LOWER(rel_path) LIKE '%p%站%' OR LOWER(rel_path) LIKE '%pixiv%')
+            """
+        ).fetchall()
+        if not cand_rows:
+            return
+        updates = iter_pixiv_backfill_updates([dict(r) for r in cand_rows])
+        if updates:
+            conn.executemany(
+                """
+                UPDATE books
+                SET title = ?, title_norm = ?, author = ?, author_norm = ?
+                WHERE id = ? AND author_custom = 0
+                """,
+                updates,
+            )
 
     @staticmethod
     def _consolidate_case_duplicate_tags(conn: sqlite3.Connection) -> None:

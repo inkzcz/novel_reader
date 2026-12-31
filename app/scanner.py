@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -20,32 +19,13 @@ from app.parser import (
     extract_leading_txt_hashtags,
     has_effective_content,
 )
+from app.pixiv_metadata import (
+    extract_pixiv_path_author,
+    has_pixiv_marker,
+    parse_book_metadata,
+    parse_filename_metadata,
+)
 from app.repository import BookRepository
-
-
-_BRACKET_TITLE_AUTHOR_RE = re.compile(
-    r"^\s*《(?P<title>[^》]+)》\s*(?:[-—_\s]*(?:作者[:：\s]*)?(?P<author>[^()（）\[\]【】]{1,24}))?\s*$"
-)
-_AUTHOR_PREFIX_RE = re.compile(r"^\s*[\[【](?P<author>[^\]】]{1,20})[\]】]\s*(?P<title>.+?)\s*$")
-_EXPLICIT_AUTHOR_SUFFIX_RE = re.compile(
-    r"^\s*(?P<title>.+?)\s*(?:[（(\[【]?\s*作者[:：\s]+(?P<author>[^)）\]】]{1,24})\s*[)）\]】]?)\s*$"
-)
-
-
-def parse_filename_metadata(stem: str) -> tuple[str, str]:
-    cleaned = stem.strip()
-    if not cleaned:
-        return "未命名文档", ""
-
-    for pattern in (_EXPLICIT_AUTHOR_SUFFIX_RE, _BRACKET_TITLE_AUTHOR_RE, _AUTHOR_PREFIX_RE):
-        m = pattern.match(cleaned)
-        if m:
-            title = (m.group("title") or "").strip(" -—_《》")
-            author = (m.group("author") or "").strip(" -—_")
-            if title:
-                return title, author
-
-    return cleaned.strip("《》 "), ""
 
 
 def compute_file_sha256(file_path: Path) -> str:
@@ -243,6 +223,7 @@ class LibraryScanner:
     def _execute_scan(self, *, force: bool, started_at: str, t0: float) -> dict[str, Any]:
         self.novels_dir.mkdir(parents=True, exist_ok=True)
         root = self.novels_dir.resolve()
+        root_is_pixiv = any(has_pixiv_marker(part) for part in root.parts)
         matcher = self._load_active_matcher()
         filter_forum = self.parser.filter_forum_lines if self.parser is not None else True
 
@@ -305,6 +286,7 @@ class LibraryScanner:
         marked_missing = 0
         excluded_hidden = 0
         auto_tagged_books = 0
+        auto_author_books = 0
         alias_redirected_count = 0
         synced_duplicate_books = 0
         synced_duplicate_tag_links = 0
@@ -393,6 +375,32 @@ class LibraryScanner:
                     needs_auto_tag_backfill = ext == ".txt" and int(row.get("auto_tag_scanned") or 0) == 0
 
                     if is_same_stat and not was_excluded_or_missing and not force:
+                        if int(row.get("author_custom") or 0) == 0:
+                            pixiv_author = extract_pixiv_path_author(rel_path, root_is_pixiv=root_is_pixiv)
+                            if pixiv_author:
+                                p_title, p_author = parse_book_metadata(
+                                    full_path.stem, rel_path=rel_path, root_is_pixiv=root_is_pixiv
+                                )
+                                curr_author = str(row.get("author") or "").strip()
+                                next_title = row["title"] if row["title_custom"] else p_title
+                                if p_author and (curr_author != p_author or next_title != row["title"]):
+                                    conn.execute(
+                                        """
+                                        UPDATE books
+                                        SET title = ?, title_norm = ?, author = ?, author_norm = ?, updated_at = ?
+                                        WHERE id = ?
+                                        """,
+                                        (
+                                            next_title,
+                                            normalize_search_text(next_title),
+                                            p_author,
+                                            normalize_search_text(p_author),
+                                            now,
+                                            rid,
+                                        ),
+                                    )
+                                    if curr_author != p_author:
+                                        auto_author_books += 1
                         if needs_auto_tag_backfill:
                             found_tags = extract_leading_txt_hashtags(full_path)
                             if found_tags:
@@ -407,6 +415,19 @@ class LibraryScanner:
                         continue
 
                     if is_same_stat and was_excluded_or_missing and not force:
+                        pixiv_author = extract_pixiv_path_author(rel_path, root_is_pixiv=root_is_pixiv)
+                        p_title, p_author = parse_book_metadata(
+                            full_path.stem, rel_path=rel_path, root_is_pixiv=root_is_pixiv
+                        )
+                        next_title = row["title"] if row["title_custom"] else p_title
+                        curr_author = str(row.get("author") or "").strip()
+                        next_author = (
+                            row["author"]
+                            if (row["author_custom"] or (curr_author and not p_author))
+                            else p_author
+                        )
+                        if pixiv_author and next_author and curr_author != next_author:
+                            auto_author_books += 1
                         if needs_auto_tag_backfill:
                             found_tags = extract_leading_txt_hashtags(full_path)
                             if found_tags:
@@ -417,20 +438,38 @@ class LibraryScanner:
                                 if bound > 0:
                                     auto_tagged_books += 1
                         conn.execute(
-                            "UPDATE books SET is_missing = 0, is_excluded = 0, auto_tag_scanned = 1, updated_at = ? WHERE id = ?",
-                            (now, rid),
+                            """
+                            UPDATE books
+                            SET title = ?, title_norm = ?, author = ?, author_norm = ?,
+                                is_missing = 0, is_excluded = 0, auto_tag_scanned = 1, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                next_title,
+                                normalize_search_text(next_title),
+                                next_author,
+                                normalize_search_text(next_author),
+                                now,
+                                rid,
+                            ),
                         )
                         updated += 1
                         continue
 
                     new_hash = compute_file_sha256(full_path)
-                    parsed_title, parsed_author = parse_filename_metadata(full_path.stem)
+                    pixiv_author = extract_pixiv_path_author(rel_path, root_is_pixiv=root_is_pixiv)
+                    parsed_title, parsed_author = parse_book_metadata(
+                        full_path.stem, rel_path=rel_path, root_is_pixiv=root_is_pixiv
+                    )
                     eff_title = row["title"] if row["title_custom"] else parsed_title
+                    curr_author = str(row.get("author") or "").strip()
                     eff_author = (
                         row["author"]
-                        if (row["author_custom"] or (row["author"] and not parsed_author))
+                        if (row["author_custom"] or (curr_author and not parsed_author))
                         else parsed_author
                     )
+                    if pixiv_author and eff_author and curr_author != eff_author:
+                        auto_author_books += 1
                     conn.execute(
                         """
                         UPDATE books
@@ -483,7 +522,10 @@ class LibraryScanner:
                     continue
 
                 content_hash = compute_file_sha256(full_path)
-                parsed_title, parsed_author = parse_filename_metadata(full_path.stem)
+                pixiv_author = extract_pixiv_path_author(rel_path, root_is_pixiv=root_is_pixiv)
+                parsed_title, parsed_author = parse_book_metadata(
+                    full_path.stem, rel_path=rel_path, root_is_pixiv=root_is_pixiv
+                )
 
                 candidates = orphan_candidates_by_hash.get(content_hash, [])
                 matched_orphan = None
@@ -497,11 +539,14 @@ class LibraryScanner:
                 if matched_orphan is not None:
                     target_book_id = int(matched_orphan["id"])
                     new_title = matched_orphan["title"] if matched_orphan["title_custom"] else parsed_title
+                    prev_orphan_author = str(matched_orphan.get("author") or "").strip()
                     new_author = (
                         matched_orphan["author"]
-                        if (matched_orphan["author_custom"] or (matched_orphan["author"] and not parsed_author))
+                        if (matched_orphan["author_custom"] or (prev_orphan_author and not parsed_author))
                         else parsed_author
                     )
+                    if pixiv_author and new_author and prev_orphan_author != new_author:
+                        auto_author_books += 1
                     conn.execute(
                         """
                         UPDATE books
@@ -579,6 +624,8 @@ class LibraryScanner:
                         ),
                     )
                     new_book_id = int(cur.lastrowid)
+                    if pixiv_author and parsed_author:
+                        auto_author_books += 1
                     if ext == ".txt":
                         found_tags = extract_leading_txt_hashtags(full_path)
                         if found_tags:
@@ -635,6 +682,7 @@ class LibraryScanner:
             "skipped_empty_files": skipped_empty_files,
             "excluded_hidden": excluded_hidden,
             "auto_tagged_books": auto_tagged_books,
+            "auto_author_books": auto_author_books,
             "alias_redirected_count": alias_redirected_count,
             "synced_duplicate_books": synced_duplicate_books,
             "synced_duplicate_tag_links": synced_duplicate_tag_links,
