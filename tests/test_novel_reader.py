@@ -61,7 +61,7 @@ class NovelReaderTestCase(unittest.TestCase):
         (self.novels_dir / "冰川考察手记.txt").write_text("\n".join(large_lines), encoding="utf-8")
 
         self.settings = Settings(
-            app_version="0.6.2",
+            app_version="0.6.3",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -295,7 +295,7 @@ class NovelReaderTestCase(unittest.TestCase):
         self.client_cm.__exit__(None, None, None)
 
         upgraded_settings = Settings(
-            app_version="0.6.3",
+            app_version="0.6.4",
             novels_dir=self.novels_dir,
             app_dir=self.app_dir,
             db_path=self.app_dir / "library.sqlite3",
@@ -308,7 +308,7 @@ class NovelReaderTestCase(unittest.TestCase):
         upgraded_app = create_app(upgraded_settings)
         with TestClient(upgraded_app) as client2:
             health = client2.get("/api/health").json()
-            self.assertEqual(health["version"], "0.6.3")
+            self.assertEqual(health["version"], "0.6.4")
             self.assertEqual(health["book_count"], 4)
 
             persisted_book = client2.get(f"/api/books/{bid}").json()["book"]
@@ -1252,7 +1252,7 @@ class NovelReaderTestCase(unittest.TestCase):
         p1_after = self.client.get(f"/api/books/{p1_id}").json()["book"]
         self.assertEqual(p1_after["author"], "白川凛（手校笔名）")
 
-        # 7) Simulate upgrading a pre-v0.6.2 SQLite DB (user_version = 6) where P站 books had empty/numeric author
+        # 7) Simulate upgrading a legacy schema v6 SQLite DB where P站 books had empty/numeric author
         from app.db import Database
 
         p_legacy = self.novels_dir / "书库" / "P站合集" / "桐生院" / "[55667788] 旧版入库作品.txt"
@@ -1278,6 +1278,62 @@ class NovelReaderTestCase(unittest.TestCase):
         self.assertEqual(len(legacy_books), 1)
         self.assertEqual(legacy_books[0]["title"], "旧版入库作品")
         self.assertEqual(legacy_books[0]["author"], "桐生院")
+
+    def test_21_author_filter_bar_combinatorial_include_exclude_unauthored_and_roam(self) -> None:
+        # Initial 4 books: '远航纪事'(林海), '時間旅行筆記'(陳墨), '星际观测档案'(无作者), '冰川考察手记'(无作者)
+        p_extra = self.novels_dir / "P站" / "白川凛" / "潮汐纪事.txt"
+        p_extra.parent.mkdir(parents=True, exist_ok=True)
+        p_extra.write_text("第一章 潮汐\n记录海岸潮汐变化。\n", encoding="utf-8")
+        self.client.post("/api/library/scan")
+
+        base_res = self.client.get("/api/books").json()
+        self.assertEqual(base_res["total"], 5)
+        self.assertEqual(base_res["facets"]["unauthored"], 2)
+        self.assertEqual(base_res["author_counts"]["林海"], 1)
+        self.assertEqual(base_res["author_counts"]["陈墨"], 1)
+        self.assertEqual(base_res["author_counts"]["白川凛"], 1)
+
+        # 1) Multi-author include (OR) with Simplified/Traditional normalization ('陈墨' matches '陳墨')
+        inc_two = self.client.get(
+            "/api/books",
+            params={"include_authors": "白川凛||陈墨"},
+        ).json()
+        self.assertEqual(inc_two["total"], 2)
+        self.assertEqual({b["title"] for b in inc_two["items"]}, {"潮汐纪事", "時間旅行筆記"})
+        self.assertEqual(inc_two["facets"]["unauthored"], 0)
+        # Disjunctive author_counts still reports sibling author '林海' available count (1)
+        self.assertEqual(inc_two["author_counts"]["林海"], 1)
+
+        # 2) Exclude author (NOT)
+        exc_res = self.client.get(
+            "/api/books",
+            params={"exclude_authors": "林海||白川凛"},
+        ).json()
+        self.assertEqual(exc_res["total"], 3)
+        self.assertNotIn("远航纪事", {b["title"] for b in exc_res["items"]})
+        self.assertNotIn("潮汐纪事", {b["title"] for b in exc_res["items"]})
+
+        # 3) Unauthored quick filter ('无作者')
+        unauth_res = self.client.get(
+            "/api/books",
+            params={"unauthored": "true"},
+        ).json()
+        self.assertEqual(unauth_res["total"], 2)
+        self.assertEqual({b["title"] for b in unauth_res["items"]}, {"星际观测档案", "冰川考察手记"})
+
+        # 4) Dynamic author_counts updates when narrowing by format (.txt) or organized status
+        txt_only = self.client.get("/api/books", params={"ext": ".docx"}).json()
+        self.assertEqual(txt_only["total"], 1)
+        self.assertEqual(txt_only["facets"]["unauthored"], 1)
+        self.assertEqual(txt_only["author_counts"], {})
+
+        # 5) Random Roam respects include_authors filter pool
+        roam_author = self.client.get(
+            "/api/books/roam",
+            params={"include_authors": "白川凛", "limit": 5},
+        ).json()
+        self.assertEqual(roam_author["pool_total"], 1)
+        self.assertEqual([b["title"] for b in roam_author["items"]], ["潮汐纪事"])
 
 
 if __name__ == "__main__":

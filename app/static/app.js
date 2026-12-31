@@ -1,5 +1,5 @@
 /* =========================================================
-   novel_reader v0.6.2 Zero-CDN Mobile Eye-Care PWA Client
+   novel_reader v0.6.3 Zero-CDN Mobile Eye-Care PWA Client
    ========================================================= */
 
 (function () {
@@ -7,6 +7,8 @@
 
   const STORAGE_KEY = "novel_reader_prefs_v5";
   const MAX_STREAM_CHAPTERS = 6;
+  const AUTHOR_BAR_DEFAULT_LIMIT = 32;
+  const AUTHOR_BAR_STEP = 48;
   const TAG_BAR_DEFAULT_LIMIT = 48;
   const TAG_BAR_STEP = 64;
   const TAG_MANAGER_STEP = 80;
@@ -87,7 +89,11 @@
     stats: null,
     facets: null,
     tagCounts: null,
+    authorCounts: null,
     authors: [],
+    authorByNorm: new Map(),
+    authorFilterQuery: "",
+    authorBarLimit: AUTHOR_BAR_DEFAULT_LIMIT,
     tags: [],
     tagById: new Map(),
     recentSortedTags: [],
@@ -126,7 +132,10 @@
       ext: "all",
       favorite: false,
       untagged: false,
+      unauthored: false,
       minRating: 0,
+      includeAuthors: new Set(),
+      excludeAuthors: new Set(),
       includeTags: new Set(),
       excludeTags: new Set(),
       sort: "recent_read",
@@ -356,6 +365,7 @@
     $("stat-doc").textContent = facets.doc_count ?? 0;
     $("stat-favorites").textContent = facets.favorites ?? 0;
     $("stat-untagged").textContent = facets.untagged ?? 0;
+    if ($("stat-unauthored")) $("stat-unauthored").textContent = facets.unauthored ?? 0;
     syncSummaryBadge();
   }
 
@@ -505,11 +515,30 @@
   async function loadAuthors() {
     try {
       const params = new URLSearchParams({
+        limit: "3000",
         simplified: String(isSimplifiedActive()),
         mode: activeOpenccMode(),
       });
       const data = await apiRequest(`/api/authors?${params.toString()}`);
-      state.authors = data.items || [];
+      const items = data.items || [];
+      const byNorm = new Map();
+      for (let i = 0; i < items.length; i += 1) {
+        const a = items[i];
+        a._searchKey = `${a.name || ""} ${a.display_name || ""} ${a.author_norm || ""}`
+          .toLowerCase()
+          .replace(/\s+/g, " ");
+        if (a.author_norm) {
+          byNorm.set(a.author_norm, a);
+        }
+      }
+      state.authors = items;
+      state.authorByNorm = byNorm;
+
+      const badgeEl = $("author-total-badge");
+      if (badgeEl) {
+        badgeEl.textContent = items.length > 0 ? `(${items.length})` : "";
+      }
+      renderAuthorFilterBar();
       renderExistingAuthorsDatalist();
       if (state.reader.active && state.reader.book) {
         renderReaderAuthorControls(false);
@@ -577,7 +606,10 @@
       ext: f.ext,
       favorite: String(f.favorite),
       untagged: String(f.untagged),
+      unauthored: String(f.unauthored),
       min_rating: String(f.minRating),
+      include_authors: Array.from(f.includeAuthors).join("||"),
+      exclude_authors: Array.from(f.excludeAuthors).join("||"),
       include_tags: Array.from(f.includeTags).join(","),
       exclude_tags: Array.from(f.excludeTags).join(","),
       sort: f.sort,
@@ -598,6 +630,10 @@
         state.tagCounts = data.tag_counts;
         renderTagFilterBar();
       }
+      if (data.author_counts) {
+        state.authorCounts = data.author_counts;
+        renderAuthorFilterBar();
+      }
       renderBookshelf();
       updateResetFiltersButton();
     } catch (err) {
@@ -614,7 +650,10 @@
       f.ext !== "all" ||
       f.favorite ||
       f.untagged ||
+      f.unauthored ||
       f.minRating > 0 ||
+      f.includeAuthors.size > 0 ||
+      f.excludeAuthors.size > 0 ||
       f.includeTags.size > 0 ||
       f.excludeTags.size > 0
     );
@@ -622,6 +661,142 @@
 
   function updateResetFiltersButton() {
     $("btn-reset-filters").classList.toggle("hidden", !hasActiveFilters());
+  }
+
+  function authorMatchesQuery(author, normKw) {
+    if (!normKw) return true;
+    return (author._searchKey || "").includes(normKw);
+  }
+
+  function hasNonAuthorIncludeFilters() {
+    const f = state.filters;
+    return (
+      f.q.trim() !== "" ||
+      f.organized !== "all" ||
+      f.readingStatus !== "all" ||
+      f.ext !== "all" ||
+      f.favorite ||
+      f.untagged ||
+      f.unauthored ||
+      f.minRating > 0 ||
+      f.excludeAuthors.size > 0 ||
+      f.includeTags.size > 0 ||
+      f.excludeTags.size > 0
+    );
+  }
+
+  function getAuthorDynamicCount(author) {
+    if (state.filters.unauthored) return 0;
+    if (state.authorCounts !== null && state.authorCounts !== undefined) {
+      return state.authorCounts[author.author_norm] ?? 0;
+    }
+    return author.book_count ?? 0;
+  }
+
+  function renderSingleFilterAuthorChip(author) {
+    const norm = author.author_norm;
+    const isInc = state.filters.includeAuthors.has(norm);
+    const isExc = state.filters.excludeAuthors.has(norm);
+    const cls = isInc ? "tag-chip state-include" : isExc ? "tag-chip state-exclude" : "tag-chip";
+    const sym = isInc ? "+ " : isExc ? "− " : "";
+    const label = author.display_name || author.name || norm;
+    const dynamicCount = getAuthorDynamicCount(author);
+    return `<button type="button" class="${cls}" data-filter-author-norm="${escapeHtml(norm)}" title="单击选中该作者(支持多选)，再点排除(NOT)">
+      ${sym ? `<span>${sym}</span>` : ""}<span>${escapeHtml(label)}</span>
+      <small style="opacity:0.72">(${dynamicCount})</small>
+    </button>`;
+  }
+
+  function getFilteredBookshelfAuthors(normKw) {
+    const pinned = [];
+    const seenPinned = new Set();
+    const rest = [];
+    const incSet = state.filters.includeAuthors;
+    const excSet = state.filters.excludeAuthors;
+
+    for (let i = 0; i < state.authors.length; i += 1) {
+      const a = state.authors[i];
+      const norm = a.author_norm;
+      if (incSet.has(norm) || excSet.has(norm)) {
+        pinned.push(a);
+        seenPinned.add(norm);
+        continue;
+      }
+      if (!normKw || authorMatchesQuery(a, normKw)) {
+        rest.push(a);
+      }
+    }
+
+    [incSet, excSet].forEach((setObj) => {
+      setObj.forEach((norm) => {
+        if (!seenPinned.has(norm)) {
+          seenPinned.add(norm);
+          pinned.push(
+            state.authorByNorm.get(norm) || {
+              name: norm,
+              display_name: norm,
+              author_norm: norm,
+              book_count: 0,
+            }
+          );
+        }
+      });
+    });
+
+    if (hasNonAuthorIncludeFilters() && state.authorCounts) {
+      rest.sort((a, b) => {
+        const diff = getAuthorDynamicCount(b) - getAuthorDynamicCount(a);
+        if (diff !== 0) return diff;
+        return (b.book_count || 0) - (a.book_count || 0);
+      });
+    }
+    return { pinned, rest };
+  }
+
+  function renderAuthorFilterBar() {
+    const wrap = $("author-filter-list");
+    if (!wrap) return;
+    if (!state.authors.length && !state.filters.includeAuthors.size && !state.filters.excludeAuthors.size) {
+      wrap.innerHTML = '<span class="muted-text">暂无已识别作者，扫描 P站目录或在阅读器/编辑弹窗中设置后自动呈现</span>';
+      return;
+    }
+
+    const normKw = normalizeTagSearchKw(state.authorFilterQuery);
+    const { pinned, rest } = getFilteredBookshelfAuthors(normKw);
+    const effectiveLimit = normKw ? Math.max(64, state.authorBarLimit) : state.authorBarLimit;
+    const visibleRest = rest.slice(0, effectiveLimit);
+    const hiddenCount = Math.max(0, rest.length - visibleRest.length);
+
+    if (!pinned.length && !visibleRest.length) {
+      wrap.innerHTML = `<span class="muted-text">未找到包含「${escapeHtml(state.authorFilterQuery.trim())}」的作者</span>`;
+      return;
+    }
+
+    const parts = [];
+    for (let i = 0; i < pinned.length; i += 1) {
+      parts.push(renderSingleFilterAuthorChip(pinned[i]));
+    }
+    for (let i = 0; i < visibleRest.length; i += 1) {
+      parts.push(renderSingleFilterAuthorChip(visibleRest[i]));
+    }
+
+    if (hiddenCount > 0) {
+      const nextStep = Math.min(AUTHOR_BAR_STEP, hiddenCount);
+      parts.push(
+        `<button type="button" class="tag-chip tag-chip-more" data-author-bar-more="1" title="加载更多作者">
+          + 展开更多 (${nextStep} / 剩余 ${hiddenCount})
+        </button>`
+      );
+    }
+    if (!normKw && state.authorBarLimit > AUTHOR_BAR_DEFAULT_LIMIT && rest.length > AUTHOR_BAR_DEFAULT_LIMIT) {
+      parts.push(
+        `<button type="button" class="tag-chip" data-author-bar-collapse="1" title="收起为常用前 ${AUTHOR_BAR_DEFAULT_LIMIT} 位作者">
+          收起
+        </button>`
+      );
+    }
+
+    wrap.innerHTML = parts.join("");
   }
 
   function formatTagChipHtml(tag, prefixSymbol = "") {
@@ -754,7 +929,9 @@
         const authorPart = book.display_author
           ? `<button type="button" class="book-author-link" data-quick-filter-author="${escapeHtml(
               book.display_author
-            )}" title="点击筛选该作者的全部作品">${escapeHtml(book.display_author)}</button> · `
+            )}" data-quick-filter-author-norm="${escapeHtml(
+              book.author_norm || normalizeTagKeyClient(book.author)
+            )}" title="点击在上方作者筛选列选中该作者">${escapeHtml(book.display_author)}</button> · `
           : "";
         const chapPart = book.chapter_count > 0 ? ` · ${book.chapter_count} 章` : "";
         const bmPart = book.bookmark_count > 0 ? ` · 书签 ${book.bookmark_count}` : "";
@@ -1591,7 +1768,17 @@
     if (f.ext !== "all") parts.push(f.ext.toUpperCase().replace(".", ""));
     if (f.favorite) parts.push("仅收藏");
     if (f.untagged) parts.push("未打标");
+    if (f.unauthored) parts.push("无作者");
     if (f.minRating > 0) parts.push(`${f.minRating}★+`);
+
+    f.includeAuthors.forEach((norm) => {
+      const a = state.authorByNorm.get(norm);
+      parts.push(`+作者:${a ? a.display_name || a.name : norm}`);
+    });
+    f.excludeAuthors.forEach((norm) => {
+      const a = state.authorByNorm.get(norm);
+      parts.push(`−作者:${a ? a.display_name || a.name : norm}`);
+    });
 
     const tagMap = new Map(state.tags.map((t) => [t.id, t.display_name || t.name]));
     f.includeTags.forEach((tid) => {
@@ -1659,7 +1846,10 @@
       ext: f.ext,
       favorite: String(f.favorite),
       untagged: String(f.untagged),
+      unauthored: String(f.unauthored),
       min_rating: String(f.minRating),
+      include_authors: Array.from(f.includeAuthors).join("||"),
+      exclude_authors: Array.from(f.excludeAuthors).join("||"),
       include_tags: Array.from(f.includeTags).join(","),
       exclude_tags: Array.from(f.excludeTags).join(","),
       exclude_ids: Array.from(state.roam.seenIds).slice(-240).join(","),
@@ -3296,8 +3486,83 @@
       loadBooks();
     });
 
+    $("filter-unauthored-btn").addEventListener("click", () => {
+      state.filters.unauthored = !state.filters.unauthored;
+      if (state.filters.unauthored && state.filters.includeAuthors.size > 0) {
+        state.filters.includeAuthors.clear();
+        renderAuthorFilterBar();
+      }
+      $("filter-unauthored-btn").classList.toggle("active", state.filters.unauthored);
+      state.page = 1;
+      loadBooks();
+    });
+
     $("filter-rating-select").addEventListener("change", (e) => {
       state.filters.minRating = Number(e.target.value) || 0;
+      state.page = 1;
+      loadBooks();
+    });
+
+    // Bookshelf inline Author Search & Windowed Author Filter List
+    $("author-filter-search-input").addEventListener("input", (e) => {
+      state.authorFilterQuery = e.target.value;
+      state.authorBarLimit = AUTHOR_BAR_DEFAULT_LIMIT;
+      renderAuthorFilterBar();
+    });
+
+    $("author-filter-search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const normKw = normalizeTagSearchKw(state.authorFilterQuery);
+        if (!normKw) return;
+        const { rest } = getFilteredBookshelfAuthors(normKw);
+        if (rest.length > 0) {
+          const topAuthor = rest[0];
+          state.filters.excludeAuthors.delete(topAuthor.author_norm);
+          state.filters.includeAuthors.add(topAuthor.author_norm);
+          if (state.filters.unauthored) {
+            state.filters.unauthored = false;
+            $("filter-unauthored-btn").classList.remove("active");
+          }
+          state.authorFilterQuery = "";
+          $("author-filter-search-input").value = "";
+          renderAuthorFilterBar();
+          state.page = 1;
+          loadBooks();
+        }
+      }
+    });
+
+    $("author-filter-list").addEventListener("click", (e) => {
+      const moreBtn = e.target.closest("[data-author-bar-more]");
+      if (moreBtn) {
+        state.authorBarLimit += AUTHOR_BAR_STEP;
+        renderAuthorFilterBar();
+        return;
+      }
+      const collapseBtn = e.target.closest("[data-author-bar-collapse]");
+      if (collapseBtn) {
+        state.authorBarLimit = AUTHOR_BAR_DEFAULT_LIMIT;
+        renderAuthorFilterBar();
+        return;
+      }
+      const chip = e.target.closest("[data-filter-author-norm]");
+      if (!chip) return;
+      const norm = chip.dataset.filterAuthorNorm;
+      if (!norm) return;
+      if (state.filters.includeAuthors.has(norm)) {
+        state.filters.includeAuthors.delete(norm);
+        state.filters.excludeAuthors.add(norm);
+      } else if (state.filters.excludeAuthors.has(norm)) {
+        state.filters.excludeAuthors.delete(norm);
+      } else {
+        state.filters.includeAuthors.add(norm);
+        if (state.filters.unauthored) {
+          state.filters.unauthored = false;
+          $("filter-unauthored-btn").classList.remove("active");
+        }
+      }
+      renderAuthorFilterBar();
       state.page = 1;
       loadBooks();
     });
@@ -3364,18 +3629,25 @@
       state.filters.ext = "all";
       state.filters.favorite = false;
       state.filters.untagged = false;
+      state.filters.unauthored = false;
       state.filters.minRating = 0;
+      state.filters.includeAuthors.clear();
+      state.filters.excludeAuthors.clear();
+      state.authorFilterQuery = "";
+      state.authorBarLimit = AUTHOR_BAR_DEFAULT_LIMIT;
       state.filters.includeTags.clear();
       state.filters.excludeTags.clear();
       state.tagFilterQuery = "";
       state.tagBarLimit = TAG_BAR_DEFAULT_LIMIT;
 
       $("search-input").value = "";
+      $("author-filter-search-input").value = "";
       $("tag-filter-search-input").value = "";
       $("btn-clear-search").classList.add("hidden");
       $("filter-rating-select").value = "0";
       $("filter-favorite-btn").classList.remove("active");
       $("filter-untagged-btn").classList.remove("active");
+      $("filter-unauthored-btn").classList.remove("active");
       document.querySelectorAll("#filter-organized-group .filter-pill").forEach((el) => {
         el.classList.toggle("active", el.dataset.organized === "all");
       });
@@ -3385,6 +3657,7 @@
       document.querySelectorAll("#filter-ext-group .filter-pill").forEach((el) => {
         el.classList.toggle("active", el.dataset.ext === "all");
       });
+      renderAuthorFilterBar();
       renderTagFilterBar();
       state.page = 1;
       loadBooks();
@@ -3435,14 +3708,19 @@
 
       const authorBtn = e.target.closest("[data-quick-filter-author]");
       if (authorBtn) {
-        const authorKw = (authorBtn.dataset.quickFilterAuthor || "").trim();
-        if (!authorKw) return;
-        $("search-input").value = authorKw;
-        $("btn-clear-search").classList.remove("hidden");
-        state.filters.q = authorKw;
+        const authorLabel = (authorBtn.dataset.quickFilterAuthor || "").trim();
+        const authorNorm = (authorBtn.dataset.quickFilterAuthorNorm || normalizeTagKeyClient(authorLabel)).trim();
+        if (!authorNorm) return;
+        state.filters.excludeAuthors.delete(authorNorm);
+        state.filters.includeAuthors.add(authorNorm);
+        if (state.filters.unauthored) {
+          state.filters.unauthored = false;
+          $("filter-unauthored-btn").classList.remove("active");
+        }
+        renderAuthorFilterBar();
         state.page = 1;
         loadBooks();
-        showToast(`已筛选作者「${authorKw}」`);
+        showToast(`已按作者「${authorLabel || authorNorm}」筛选`);
       }
     });
 

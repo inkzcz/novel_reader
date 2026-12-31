@@ -113,6 +113,13 @@ def _parse_csv_strs(raw: str) -> list[str]:
     return [p.strip() for p in raw.split(",") if p.strip()]
 
 
+def _parse_author_list_strs(raw: str) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    delim = "||" if "||" in raw else ","
+    return [p.strip() for p in raw.split(delim) if p.strip()]
+
+
 def _parse_csv_ints(raw: str) -> list[int]:
     if not raw or not raw.strip():
         return []
@@ -288,12 +295,12 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @application.get("/api/authors")
     def list_authors(
         q: str = Query(default=""),
-        limit: int = Query(default=200, ge=1, le=500),
+        limit: int = Query(default=0, ge=0, le=5000),
         simplified: bool = Query(default=False),
         mode: str = Query(default=settings.opencc_mode),
     ) -> dict[str, Any]:
         items = repo.list_authors(q=q, simplified=simplified, opencc_mode=mode, limit=limit)
-        return {"items": items}
+        return {"items": items, "total": len(items)}
 
     @application.get("/api/tags")
     def list_tags(
@@ -394,7 +401,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         ext: str = Query(default="all"),
         favorite: bool = Query(default=False),
         untagged: bool = Query(default=False),
+        unauthored: bool = Query(default=False),
         min_rating: int = Query(default=0, ge=0, le=5),
+        include_authors: str = Query(default=""),
+        exclude_authors: str = Query(default=""),
         include_tags: str = Query(default=""),
         exclude_tags: str = Query(default=""),
         include_tag_names: str = Query(default=""),
@@ -414,7 +424,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             ext=ext,
             favorite=favorite,
             untagged=untagged,
+            unauthored=unauthored,
             min_rating=min_rating,
+            include_authors=_parse_author_list_strs(include_authors),
+            exclude_authors=_parse_author_list_strs(exclude_authors),
             include_tag_ids=_parse_csv_ints(include_tags),
             exclude_tag_ids=_parse_csv_ints(exclude_tags),
             include_tag_names=_parse_csv_strs(include_tag_names),
@@ -444,7 +457,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         ext: str = Query(default="all"),
         favorite: bool = Query(default=False),
         untagged: bool = Query(default=False),
+        unauthored: bool = Query(default=False),
         min_rating: int = Query(default=0, ge=0, le=5),
+        include_authors: str = Query(default=""),
+        exclude_authors: str = Query(default=""),
         include_tags: str = Query(default=""),
         exclude_tags: str = Query(default=""),
         include_tag_names: str = Query(default=""),
@@ -462,7 +478,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             ext=ext,
             favorite=favorite,
             untagged=untagged,
+            unauthored=unauthored,
             min_rating=min_rating,
+            include_authors=_parse_author_list_strs(include_authors),
+            exclude_authors=_parse_author_list_strs(exclude_authors),
             include_tag_ids=_parse_csv_ints(include_tags),
             exclude_tag_ids=_parse_csv_ints(exclude_tags),
             include_tag_names=_parse_csv_strs(include_tag_names),

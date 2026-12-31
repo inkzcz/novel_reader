@@ -30,7 +30,7 @@
           <div class="brand-text">
             <div class="brand-title-row">
               <h1 class="brand-title">novel_reader</h1>
-              <span id="app-version-badge" class="version-badge">v0.6.2</span>
+              <span id="app-version-badge" class="version-badge">v0.6.3</span>
               <span id="library-summary-badge" class="summary-badge">就绪</span>
             </div>
             <p class="brand-subtitle">轻量级本地小说/文档库管理与移动端护眼阅读器</p>
@@ -160,6 +160,7 @@
             <div class="pill-group">
               <button type="button" id="filter-favorite-btn" class="filter-pill">★ 仅收藏 <em id="stat-favorites">0</em></button>
               <button type="button" id="filter-untagged-btn" class="filter-pill">未打标 <em id="stat-untagged">0</em></button>
+              <button type="button" id="filter-unauthored-btn" class="filter-pill">无作者 <em id="stat-unauthored">0</em></button>
               <select id="filter-rating-select" class="select select-compact" aria-label="最低评分筛选">
                 <option value="0">不限评分</option>
                 <option value="5">5★ 精选</option>
@@ -167,6 +168,26 @@
                 <option value="3">3★ 及以上</option>
               </select>
             </div>
+          </div>
+        </div>
+
+        <!-- Multi-Author Combinatorial Filter (OR / NOT) with Fast Author Search & Windowed Rendering -->
+        <div id="author-filter-section" class="tag-filter-section">
+          <div class="tag-filter-header">
+            <span class="filter-label">作者筛选 <small id="author-total-badge" class="tag-total-badge"></small></span>
+            <div class="tag-search-inline-wrap">
+              <input
+                id="author-filter-search-input"
+                type="search"
+                class="input input-sm tag-filter-search-input"
+                placeholder="搜索作者筛选（支持简繁/大小写忽略，回车直接筛选首个命中）..."
+                autocomplete="off"
+              />
+            </div>
+            <span class="tag-filter-hint">单击 <b>选中(可多选)</b> · 再点 <b>排除(NOT)</b> · 三击取消</span>
+          </div>
+          <div id="author-filter-list" class="tag-filter-list">
+            <span class="muted-text">暂无已识别作者，扫描 P站目录或在阅读器/编辑弹窗中设置后自动呈现</span>
           </div>
         </div>
 
